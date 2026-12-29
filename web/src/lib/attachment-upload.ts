@@ -9,6 +9,9 @@ export async function uploadWithSpec(spec: UploadAttachmentSpec, file: Blob, sig
   // The spec call carries no data so that retrying it after a lost response
   // can at worst orphan an upload, never create a duplicate attachment.
   const initial = await attachmentServiceClient.uploadAttachment({ upload: { case: "spec", value: spec } }, { signal });
+  if (initial.attachment) {
+    return initial.attachment;
+  }
   if (!initial.uploadId || initial.committedSize !== 0n || initial.maxChunkSize <= 0) {
     throw new Error("Invalid upload initialization response");
   }

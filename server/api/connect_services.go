@@ -430,6 +430,14 @@ func (s *ConnectServiceHandler) DeleteMemo(ctx context.Context, req *connect.Req
 	return connect.NewResponse(resp), nil
 }
 
+func (s *ConnectServiceHandler) ListMemoChanges(ctx context.Context, req *connect.Request[apipb.ListMemoChangesRequest]) (*connect.Response[apipb.ListMemoChangesResponse], error) {
+	resp, err := s.APIService.ListMemoChanges(ctx, req.Msg)
+	if err != nil {
+		return nil, convertGRPCError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
 func (s *ConnectServiceHandler) SemanticSearchMemos(ctx context.Context, req *connect.Request[apipb.SemanticSearchMemosRequest]) (*connect.Response[apipb.SemanticSearchMemosResponse], error) {
 	resp, err := s.APIService.SemanticSearchMemos(ctx, req.Msg)
 	if err != nil {

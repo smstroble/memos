@@ -14,9 +14,65 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <!-- memos.metadata.head -->
     <title>Memos</title>
+    <style>
+      #boot-shell {
+        min-height: 100svh;
+        background: #faf9f5;
+        padding: 16px;
+        box-sizing: border-box;
+      }
+      @media (prefers-color-scheme: dark) {
+        #boot-shell {
+          background: #0f0f0f;
+        }
+        #boot-shell .boot-card {
+          background: #181818;
+          border-color: rgba(255, 255, 255, 0.08);
+        }
+        #boot-shell .boot-bar {
+          background: rgba(255, 255, 255, 0.08);
+        }
+      }
+      #boot-shell .boot-wrap {
+        max-width: 42rem;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      #boot-shell .boot-card {
+        border-radius: 12px;
+        border: 1px solid rgba(0, 0, 0, 0.08);
+        background: #ffffff;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      #boot-shell .boot-bar {
+        height: 12px;
+        border-radius: 6px;
+        background: rgba(0, 0, 0, 0.07);
+      }
+    </style>
   </head>
   <body class="text-base w-full min-h-svh">
-    <div id="root" class="relative w-full min-h-full"></div>
+    <div id="root" class="relative w-full min-h-full">
+      <div id="boot-shell" aria-hidden="true">
+        <div class="boot-wrap">
+          <div class="boot-card">
+            <div class="boot-bar" style="width: 40%; height: 14px"></div>
+            <div class="boot-bar" style="width: 100%"></div>
+            <div class="boot-bar" style="width: 72%"></div>
+          </div>
+          <div class="boot-card">
+            <div class="boot-bar" style="width: 30%"></div>
+            <div class="boot-bar" style="width: 92%"></div>
+            <div class="boot-bar" style="width: 60%"></div>
+          </div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
     <!-- memos.metadata.body -->
   </body>

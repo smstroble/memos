@@ -299,13 +299,65 @@ test("starts with no network and shows the timeline and a memo opened earlier", 
   await expect(card("Written online, first")).toBeVisible();
 });
 
-test("says so when a view was never opened on this device", async () => {
-  // A filtered view that was not loaded before: nothing is kept for it.
+test("evaluates personal filters locally offline and says so when a non-personal view was never opened", async () => {
+  // A personal tag filter that was never opened before evaluates locally against the replica.
   await page.goto("/?filter=tagSearch:never-opened");
-  await expect(page.getByText("Not available offline")).toBeVisible();
+  await expect(page.getByText("No matching memos")).toBeVisible();
   await expect(page.locator("article")).toHaveCount(0);
+
+  // Explore was never opened on this device and is not part of the personal replica.
+  await page.goto("/explore");
+  await expect(page.getByText("Not available offline")).toBeVisible();
+
   await page.goto("/");
   await expect(card("Written online, first")).toBeVisible();
+});
+
+test("edits and deletes an existing personal memo while offline and syncs on reconnect", async () => {
+  await context.setOffline(false);
+  await expect(offlineStatus()).toHaveCount(0, { timeout: 30_000 });
+  await writeMemo("To edit offline #localtag");
+  await expectAllSent();
+  await expect(card("To edit offline #localtag")).toBeVisible();
+
+  // Wait for replica sync to include the new memo before going offline.
+  await context.setOffline(true);
+  await page.reload();
+  await expect(card("To edit offline #localtag")).toBeVisible();
+
+  // Edit the existing server memo while offline.
+  const editor = await openEdit("To edit offline #localtag");
+  await editor.fill("Edited while offline #localtag");
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await expect(card("Edited while offline #localtag")).toBeVisible();
+
+  // Offline tag search finds the newly edited memo locally.
+  await page.goto("/?filter=tagSearch:localtag");
+  await expect(card("Edited while offline #localtag")).toBeVisible();
+
+  // Reload offline: the offline edit persists from IndexedDB.
+  await page.goto("/");
+  await expect(card("Edited while offline #localtag")).toBeVisible();
+
+  // Reconnect and verify the server receives the edit.
+  await context.setOffline(false);
+  await expect.poll(async () => (await serverMemos("Edited while offline #localtag")).length, { timeout: 30_000 }).toBe(1);
+
+  // Now delete the memo while offline, reload offline, then reconnect and verify server deletion.
+  await context.setOffline(true);
+  await card("Edited while offline #localtag").getByRole("button", { name: "More" }).click();
+  await page.getByRole("menuitem", { name: "Delete" }).click();
+  await page.getByRole("button", { name: "Delete" }).click();
+  await expect(card("Edited while offline #localtag")).toHaveCount(0);
+
+  await page.reload();
+  await expect(card("Edited while offline #localtag")).toHaveCount(0);
+
+  await context.setOffline(false);
+  await expect.poll(async () => (await serverMemos("Edited while offline #localtag")).length, { timeout: 30_000 }).toBe(0);
+
+  // Restore offline state expected by the following test in this serial suite.
+  await context.setOffline(true);
 });
 
 test("keeps a memo written with no network, through a reload, and creates it exactly once", async () => {

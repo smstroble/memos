@@ -58,6 +58,19 @@ func (s *APIService) UploadAttachment(ctx context.Context, request *apipb.Upload
 	var upload *attachmentUpload
 	switch u := request.Upload.(type) {
 	case *apipb.UploadAttachmentRequest_Spec:
+		if u.Spec.GetAttachmentId() != "" && u.Spec.GetReplaceAttachment() == "" {
+			if existing, getErr := s.Store.GetAttachment(ctx, &store.FindAttachment{UID: &u.Spec.AttachmentId, CreatorID: &user.ID}); getErr == nil && existing != nil {
+				attMsg, convErr := s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + existing.UID})
+				if convErr == nil {
+					return &apipb.UploadAttachmentResponse{
+						UploadId:      "existing-" + existing.UID,
+						CommittedSize: u.Spec.TotalSize,
+						Attachment:    attMsg,
+						MaxChunkSize:  uploadChunkSize,
+					}, nil
+				}
+			}
+		}
 		if err := s.throttleAndCharge(ratelimit.ScopeUploadUser, userKey(user.ID), 1); err != nil {
 			return nil, err
 		}

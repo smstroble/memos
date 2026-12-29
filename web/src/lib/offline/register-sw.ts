@@ -79,6 +79,16 @@ async function register() {
   }
 }
 
+const syncWakeListeners = new Set<() => void>();
+
+/** Calls `listener` when the service worker wakes this tab after a Background Sync event. */
+export function onServiceWorkerSyncWakeup(listener: () => void): () => void {
+  syncWakeListeners.add(listener);
+  return () => {
+    syncWakeListeners.delete(listener);
+  };
+}
+
 /**
  * Registers the service worker that lets the app start with no network. Only in a
  * production build, and only where a browser allows one: HTTPS or localhost. Elsewhere the
@@ -87,6 +97,11 @@ async function register() {
 export function registerServiceWorker() {
   if (!import.meta.env.PROD) return;
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    if ((event.data as { type?: string } | null)?.type === "DRAIN_OUTBOX") {
+      for (const listener of syncWakeListeners) listener();
+    }
+  });
   if (document.readyState === "complete") {
     void register();
   } else {

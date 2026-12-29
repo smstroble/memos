@@ -1,12 +1,12 @@
 import { Code } from "@connectrpc/connect";
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { clearAccessToken, getAccessToken } from "@/auth-state";
+import { clearAccessToken, getAccessToken, hasStoredToken } from "@/auth-state";
 import { authServiceClient, refreshAccessToken, userServiceClient } from "@/connect";
 import { userKeys } from "@/hooks/useUserQueries";
 import { getDevicePreferences, subscribeDevicePreferences } from "@/lib/device-preferences";
 import { hasConnectCode } from "@/lib/error";
-import { isTransportFailure } from "@/lib/offline/reachability";
+import { isTransportFailure, withStartupTimeout } from "@/lib/offline/reachability";
 import { clearReadingCopy, loadSnapshot, saveSnapshot, setReadingCopyUser, updateSnapshotTags } from "@/lib/offline/reading-copy";
 import { showErrorToast } from "@/lib/toast";
 import type {
@@ -111,8 +111,8 @@ const PENDING_STATE: AuthState = {
 /** Startup stopped because the server did not answer. The identity stays unsettled. */
 const UNREACHABLE_STATE: AuthState = { ...PENDING_STATE, isLoading: false, isServerUnreachable: true };
 
-async function fetchUserSettings(userName: string) {
-  const { userSettings: settings } = await userServiceClient.listUserSettings({ parent: userName });
+async function fetchUserSettings(userName: string, signal?: AbortSignal) {
+  const { userSettings: settings } = await userServiceClient.listUserSettings({ parent: userName }, signal ? { signal } : undefined);
   const generalSetting = settings.find((s) => s.value.case === "generalSetting");
   const webhooksSetting = settings.find((s) => s.value.case === "webhooksSetting");
   const tagsSetting = settings.find((s) => s.value.case === "tagsSetting");
@@ -160,25 +160,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (signingOutRef.current) return;
     const generation = ++generationRef.current;
     const superseded = () => generation !== generationRef.current;
-    // `isServerUnreachable` is left as it is: while a retry runs, the retry screen stays up.
-    setState((prev) => ({
-      ...prev,
-      isUserSettingsInitialized: false,
-      isInitialized: false,
-      isLoading: true,
-    }));
+    const hadAccount = accountRef.current !== undefined;
+    const mayHaveSession = Boolean(getAccessToken()) || (typeof hasStoredToken === "function" && hasStoredToken());
 
-    // With no answer from the server, start as the user the app last started as, from the
-    // copy kept then. Without a copy the identity stays unknown and the retry screen shows.
-    // `verified` is the account the server has just confirmed, when it got that far: a copy
-    // kept for anyone else is not this session's to show.
-    const startWithoutServer = async (verified?: string) => {
-      const snapshot = await loadSnapshot<AccountSnapshot>("account");
-      if (superseded()) return;
-      if (!snapshot || snapshot.user !== snapshot.value.currentUser.name || (verified !== undefined && snapshot.user !== verified)) {
-        setState(UNREACHABLE_STATE);
-        return;
-      }
+    // Local-first cold boot: hydrate immediately from the kept account snapshot when a
+    // session token exists on this device, then revalidate against the server in the
+    // background without blocking first render on flaky or offline connections.
+    let hydratedSnapshotUser: string | undefined;
+    const applyAccountSnapshot = (snapshot: { user: string; value: AccountSnapshot }) => {
+      hydratedSnapshotUser = snapshot.user;
       accountRef.current = snapshot.value;
       const { currentUser, ...settings } = snapshot.value;
       setReadingCopyUser(currentUser.name);
@@ -197,13 +187,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
     };
 
+    if (!hadAccount && mayHaveSession) {
+      const snapshot = await loadSnapshot<AccountSnapshot>("account");
+      if (superseded()) return;
+      if (snapshot && snapshot.user === snapshot.value.currentUser.name) {
+        applyAccountSnapshot(snapshot);
+      }
+    }
+
+    if (!hydratedSnapshotUser) {
+      // `isServerUnreachable` is left as it is: while a retry runs, the retry screen stays up.
+      setState((prev) => ({
+        ...prev,
+        isUserSettingsInitialized: false,
+        isInitialized: false,
+        isLoading: true,
+      }));
+    }
+
+    // With no answer from the server, start as the user the app last started as, from the
+    // copy kept then. Without a copy the identity stays unknown and the retry screen shows.
+    // `verified` is the account the server has just confirmed, when it got that far: a copy
+    // kept for anyone else is not this session's to show.
+    const startWithoutServer = async (verified?: string) => {
+      if (hydratedSnapshotUser && (verified === undefined || hydratedSnapshotUser === verified)) {
+        return;
+      }
+      const snapshot = await loadSnapshot<AccountSnapshot>("account");
+      if (superseded()) return;
+      if (!snapshot || snapshot.user !== snapshot.value.currentUser.name || (verified !== undefined && snapshot.user !== verified)) {
+        accountRef.current = undefined;
+        setState(UNREACHABLE_STATE);
+        return;
+      }
+      applyAccountSnapshot(snapshot);
+    };
+
     // Try to get or refresh the access token.
     // This handles PWA isolated storage scenarios (e.g., iOS Safari) where localStorage
     // may be empty but a valid HTTP-only refresh token cookie still exists.
     // getAccessToken() returns a cached token or loads from localStorage if valid.
     if (!getAccessToken()) {
       try {
-        await refreshAccessToken();
+        await withStartupTimeout(() => refreshAccessToken());
       } catch (error) {
         // No answer, or a server error, is not a refusal: whether a session exists is still
         // unknown. Nothing is deleted, and the app starts from the kept copy or waits.
@@ -229,11 +255,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     let verified: string | undefined;
     try {
-      const { user: currentUser } = await authServiceClient.getCurrentUser({});
+      const { user: currentUser } = await withStartupTimeout((signal) => authServiceClient.getCurrentUser({}, { signal }));
       if (superseded()) return;
 
       if (!currentUser) {
         clearAccessToken();
+        setReadingCopyUser(undefined);
+        void clearReadingCopy();
         accountRef.current = undefined;
         setState(UNAUTHENTICATED_STATE);
         return;
@@ -245,16 +273,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       // Publish the verified identity immediately so route modules and their
       // data queries can start while display-sensitive settings are loading.
+      // When already hydrated from the same user's snapshot, keep settings ready to avoid UI flicker.
       setState((prev) => ({
         ...prev,
         currentUser,
         isIdentityInitialized: true,
+        ...(hydratedSnapshotUser && hydratedSnapshotUser !== currentUser.name
+          ? { isUserSettingsInitialized: false, isInitialized: false, isFromSnapshot: false }
+          : {}),
       }));
 
       queryClient.setQueryData(userKeys.currentUser(), currentUser);
       queryClient.setQueryData(userKeys.detail(currentUser.name), currentUser);
 
-      const settings = await fetchUserSettings(currentUser.name);
+      const settings = await withStartupTimeout((signal) => fetchUserSettings(currentUser.name, signal));
       if (superseded()) return;
 
       setState({

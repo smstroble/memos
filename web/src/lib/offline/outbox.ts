@@ -399,6 +399,14 @@ export async function enqueueMemo(request: CreateMemoRequest, user: string, file
     throw error;
   }
   requestPersistentStorage();
+  if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+    void navigator.serviceWorker.ready
+      .then((reg) => {
+        const syncManager = (reg as ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }).sync;
+        return syncManager?.register("memos-outbox-sync");
+      })
+      .catch(() => undefined);
+  }
   return buildPendingMemo(record);
 }
 

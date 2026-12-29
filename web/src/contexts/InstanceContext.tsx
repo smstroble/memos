@@ -3,7 +3,7 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useM
 import { instanceServiceClient } from "@/connect";
 import { useAccessSetting, useUpdateInstanceSetting } from "@/hooks/useInstanceQueries";
 import { getDevicePreferences, subscribeDevicePreferences } from "@/lib/device-preferences";
-import { isTransportFailure } from "@/lib/offline/reachability";
+import { isTransportFailure, withStartupTimeout } from "@/lib/offline/reachability";
 import { loadSnapshot, saveSnapshot } from "@/lib/offline/reading-copy";
 import {
   InstanceProfile,
@@ -138,8 +138,7 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
   // user, so it is loaded again when the identity changes.
   const loadProfile = useCallback(
     () =>
-      instanceServiceClient
-        .getInstanceProfile({})
+      withStartupTimeout((signal) => instanceServiceClient.getInstanceProfile({}, { signal }))
         .then((profile) => {
           // Managed attachment URLs are resolved against the instance URL, and the
           // parser runs outside React (card layout estimation), so it reads the
@@ -180,14 +179,41 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
   }, [loadProfile]);
 
   const initialize = useCallback(async () => {
-    setState((prev) => ({ ...prev, isLoading: true }));
+    // Local-first cold boot: hydrate instance profile and general settings immediately from
+    // the kept snapshot so routing and shell metadata unlock before network round trips finish.
+    let hydratedFromSnapshot = false;
+    if (!instanceRef.current) {
+      const snapshot = await loadSnapshot<InstanceSnapshot>("instance");
+      if (snapshot) {
+        hydratedFromSnapshot = true;
+        instanceRef.current = snapshot.value;
+        setManagedAttachmentInstanceUrl(snapshot.value.profile.instanceUrl);
+        setState((prev) => ({
+          ...prev,
+          profile: snapshot.value.profile,
+          settings: prev.settings.length > 0 ? prev.settings : snapshot.value.settings,
+          isProfileInitialized: true,
+          profileLoaded: true,
+          isInitialized: true,
+          isLoading: false,
+        }));
+      }
+    }
+
+    if (!hydratedFromSnapshot) {
+      setState((prev) => ({ ...prev, isLoading: true }));
+    }
 
     const profileRequest = loadProfile();
 
-    const settingsRequest = instanceServiceClient
-      .batchGetInstanceSettings({
-        names: [buildInstanceSettingName(InstanceSetting_Key.GENERAL)],
-      })
+    const settingsRequest = withStartupTimeout((signal) =>
+      instanceServiceClient.batchGetInstanceSettings(
+        {
+          names: [buildInstanceSettingName(InstanceSetting_Key.GENERAL)],
+        },
+        { signal },
+      ),
+    )
       .then((settingsResponse) => {
         for (const setting of settingsResponse.instanceSettings) {
           fetchedSettingsRef.current.add(setting.name);

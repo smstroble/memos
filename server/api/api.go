@@ -303,8 +303,11 @@ func newProfileRateLimiter(profile *profile.Profile) ratelimit.Limiter {
 // of the gateway's legacy set, which also maps Grpc-Metadata-* headers such as
 // the Grpc-Metadata-Cookie that REST clients use to send the refresh cookie.
 func gatewayIncomingHeaderMatcher(key string) (string, bool) {
-	if http.CanonicalHeaderKey(key) == challengeTokenHeader {
+	switch http.CanonicalHeaderKey(key) {
+	case challengeTokenHeader:
 		return challengeTokenMetadataKey, true
+	case idempotencyKeyHeader:
+		return idempotencyKeyMetadataKey, true
 	}
 	return runtime.LegacyHeaderMatcher(key)
 }

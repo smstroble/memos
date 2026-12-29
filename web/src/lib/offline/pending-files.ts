@@ -4,6 +4,22 @@
  * that builds an attachment URL asks here first and shows the file from the browser.
  */
 const urls = new Map<string, string>();
+let version = 0;
+const listeners = new Set<() => void>();
+
+function notify() {
+  version++;
+  for (const listener of listeners) listener();
+}
+
+export function subscribePendingFiles(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export const getPendingFilesVersion = (): number => version;
 
 /**
  * How long a local URL stays loadable after it stops being handed out. Views memoize the
@@ -19,6 +35,7 @@ export function setPendingFile(attachmentName: string, blob: Blob) {
   releasePendingFile(attachmentName);
   try {
     urls.set(attachmentName, URL.createObjectURL(blob));
+    notify();
   } catch {
     // No object URLs here: the file shows as broken until it has uploaded, and still sends.
   }
@@ -32,6 +49,7 @@ export function releasePendingFile(attachmentName: string) {
   const url = urls.get(attachmentName);
   if (!url) return;
   urls.delete(attachmentName);
+  notify();
   setTimeout(() => {
     try {
       URL.revokeObjectURL(url);

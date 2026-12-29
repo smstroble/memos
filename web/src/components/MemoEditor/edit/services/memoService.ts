@@ -169,6 +169,10 @@ export interface MemoSaveOperations {
   isQueuedMemo?: (name: string) => boolean;
   /** Edits a memo that waits in the outbox, with any new files it gains. Nothing is sent. */
   updateQueuedMemo?: (update: Partial<Memo>, updateMask: string[], files: QueuedFile[]) => Promise<Memo>;
+  /** Whether an edit to an existing saved memo can be queued locally while offline. */
+  canQueueOfflineUpdate?: (name: string) => boolean;
+  /** Queues an offline edit (and any newly attached files) to an existing saved memo. */
+  queueOfflineUpdate?: (update: Partial<Memo>, updateMask: string[], files: QueuedFile[]) => Promise<Memo>;
 }
 
 /** The attachment a queued file will become, named ahead of its upload so the memo can list it. */
@@ -202,10 +206,14 @@ export const memoService = {
     const additions = state.localFiles.filter((file) => !file.replaces);
     const replacements = state.localFiles.filter((file) => file.replaces);
     // A new memo or comment goes to the outbox and takes its new files along; they upload
-    // from there. So does an edit of a memo that is itself still waiting there. An edit of a
-    // saved memo, and a draft that replaces a saved drawing, still need the server now.
+    // from there. So does an edit of a memo still waiting there, or an offline edit of a
+    // personal saved memo. Replacing a saved drawing still needs the server now.
     const editsQueued = Boolean(options.memoName && operations.updateQueuedMemo && operations.isQueuedMemo?.(options.memoName));
-    const queues = (editsQueued || !options.memoName) && replacements.length === 0 && (operations.canQueueMemo?.() ?? false);
+    const editsOffline = Boolean(
+      options.memoName && !editsQueued && operations.queueOfflineUpdate && operations.canQueueOfflineUpdate?.(options.memoName),
+    );
+    const queues =
+      replacements.length === 0 && (editsOffline || ((editsQueued || !options.memoName) && (operations.canQueueMemo?.() ?? false)));
     const queuedFiles: QueuedFile[] = queues
       ? await Promise.all(
           additions.map(async (file) => {
@@ -242,6 +250,15 @@ export const memoService = {
         if (mask.size === 0) return { memoName: prevMemo.name, hasChanges: false };
         if (mask.has("attachments")) patch.attachments = allAttachments;
         const memo = await operations.updateQueuedMemo(patch, Array.from(mask), queuedFiles);
+        return { memoName: memo.name, hasChanges: true };
+      }
+
+      // An offline edit to an existing personal memo is queued in the mutation outbox with
+      // its new files so it syncs with LWW + Idempotency-Key when the server answers.
+      if (editsOffline && queues && operations.queueOfflineUpdate && !mask.has("space")) {
+        if (mask.size === 0) return { memoName: prevMemo.name, hasChanges: false };
+        if (mask.has("attachments")) patch.attachments = allAttachments;
+        const memo = await operations.queueOfflineUpdate(patch, Array.from(mask), queuedFiles);
         return { memoName: memo.name, hasChanges: true };
       }
 

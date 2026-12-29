@@ -201,6 +201,39 @@ export function checkReachability(): Promise<boolean> {
   return probing;
 }
 
+/** Maximum time a startup revalidation waits on a stalled ("lie-fi") network before treating the server as unreachable. */
+export const STARTUP_TIMEOUT_MS = 5_000;
+
+/**
+ * Runs a startup network request with a bounded timeout. A timeout is treated as a transport
+ * failure (`TransportError`) and flips reachability to `unreachable`, unlike caller-initiated
+ * aborts.
+ */
+export async function withStartupTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number = STARTUP_TIMEOUT_MS): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reportUnreachable();
+      reject(new TransportError(new Error("Startup request timed out")));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([work(controller.signal), timeoutPromise]);
+  } catch (error) {
+    if (timedOut) {
+      reportUnreachable();
+      throw new TransportError(new Error("Startup request timed out"));
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Probes again at the moments a connection tends to come back: the browser reports a
  * network change, or the tab is shown again. Returns a cleanup.

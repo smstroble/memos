@@ -1,10 +1,11 @@
 import { buttonClasses } from "@usememos/ui";
 import { DownloadIcon, ExternalLinkIcon, FileIcon, type LucideIcon, PlayIcon } from "lucide-react";
 import type { KeyboardEvent, PropsWithChildren } from "react";
-import { Suspense, useMemo, useState } from "react";
+import { Suspense, useState, useSyncExternalStore } from "react";
 import { DRAWING_PAPER, DrawingViewer, isDrawingFilename } from "@/components/DrawingSheet";
 import MotionPhotoPreview from "@/components/MotionPhotoPreview";
 import VideoPoster from "@/components/VideoPoster";
+import { getPendingFilesVersion, subscribePendingFiles } from "@/lib/offline/pending-files";
 import { cn } from "@/lib/utils";
 import type { Attachment } from "@/types/proto/api/attachment_service_pb";
 import type { Memo } from "@/types/proto/api/memo_service_pb";
@@ -262,7 +263,8 @@ interface AttachmentGalleryProps {
 
 /** The memo's images, motion photos and videos as the bare gallery, flush with the content. */
 export const AttachmentGallery = ({ visual, onImagePreview, drawings }: AttachmentGalleryProps) => {
-  const visualItems = useMemo(() => buildAttachmentVisualItems(visual), [visual]);
+  const pendingFilesVersion = useSyncExternalStore(subscribePendingFiles, getPendingFilesVersion, getPendingFilesVersion);
+  const visualItems = pendingFilesVersion >= 0 ? buildAttachmentVisualItems(visual) : [];
   const layout = resolveVisualGalleryLayout(visualItems);
   const [openDrawing, setOpenDrawing] = useState<VisualItem>();
 

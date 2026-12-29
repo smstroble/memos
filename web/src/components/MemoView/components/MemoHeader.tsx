@@ -8,9 +8,10 @@ import { useMemoSelection } from "@/components/PagedMemoList/MemoSelectionContex
 import RelativeTime from "@/components/RelativeTime";
 import { useNewMemo } from "@/contexts/NewMemoContext";
 import { useSpaceByName } from "@/contexts/SpaceContext";
-import { useOutboxActions, useShowsAsWaiting } from "@/hooks/useOutbox";
+import { useOutboxActions, usePendingMutation, useShowsAsWaiting } from "@/hooks/useOutbox";
 import { useReachability } from "@/hooks/useReachability";
 import i18n from "@/i18n";
+import type { MutationOutboxRecord } from "@/lib/offline/mutation-outbox";
 import type { OutboxItem } from "@/lib/offline/outbox";
 import { canRetryUnchanged } from "@/lib/offline/outbox-drain";
 import { cn } from "@/lib/utils";
@@ -64,6 +65,7 @@ const MemoHeader: React.FC<MemoHeaderProps> = ({ cardRef, timeDisplay = "relativ
   const spaceMetadata = showSpace && memo.space ? <MemoSpaceBadge spaceName={memo.space} /> : null;
   const showsCreator = Boolean(showCreator && creator);
   const isNew = memo.name === newMemoName;
+  const pendingMutation = usePendingMutation(memo.name);
 
   // While the card edits in place, the session's timestamp row is the header: the body
   // hands it the identity (`CreatorDisplay`) to lead with, and the time, visibility and
@@ -89,7 +91,7 @@ const MemoHeader: React.FC<MemoHeaderProps> = ({ cardRef, timeDisplay = "relativ
           />
           {spaceMetadata}
         </div>
-        {pending ? <SyncMark item={pending} /> : isNew && <NewBadge />}
+        {pending ? <SyncMark item={pending} /> : pendingMutation ? <MutationSyncMark record={pendingMutation} /> : isNew && <NewBadge />}
       </div>
 
       {pending ? <PendingActions item={pending} /> : <SavedActions cardRef={cardRef} showVisibility={showVisibility} />}
@@ -178,6 +180,39 @@ const SyncMark = ({ item }: { item: OutboxItem }) => {
   }
   // A memo saved while the server answers passes through in a moment, and is not marked.
   if (!showsAsWaiting) return null;
+  const Icon = unreachable ? CloudOffIcon : CloudUploadIcon;
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        openOnHover
+        delay={300}
+        data-sync-state="waiting"
+        aria-label={t("offline.on-device")}
+        className={cn(MEMO_HEADER_ACTION_CLASSES, "shrink-0")}
+      >
+        <Icon aria-hidden="true" />
+      </Popover.Trigger>
+      <Popover.Popup align="start" variant="list" className="w-56">
+        <Popover.Title>{t("offline.on-device")}</Popover.Title>
+        <Popover.Description>{t("offline.on-device-description")}</Popover.Description>
+      </Popover.Popup>
+    </Popover.Root>
+  );
+};
+
+/** Marks a saved memo that has local edits waiting in the mutation outbox. */
+const MutationSyncMark = ({ record }: { record: MutationOutboxRecord }) => {
+  const t = useTranslate();
+  const unreachable = useReachability() === "unreachable";
+
+  if (record.state === "rejected") {
+    return (
+      <span data-sync-state="failed" className="flex shrink-0 items-center gap-1 mu-caption text-mu-danger">
+        <CircleAlertIcon aria-hidden="true" className="mu-icon-xs shrink-0" />
+        {t("offline.sync-failed")}
+      </span>
+    );
+  }
   const Icon = unreachable ? CloudOffIcon : CloudUploadIcon;
   return (
     <Popover.Root>

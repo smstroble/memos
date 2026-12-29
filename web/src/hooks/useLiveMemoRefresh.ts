@@ -7,6 +7,7 @@ import { memoKeys } from "@/hooks/useMemoQueries";
 import { spaceKeys } from "@/hooks/useSpaceQueries";
 import { userKeys } from "@/hooks/useUserQueries";
 import { reachabilityFetch } from "@/lib/offline/reachability";
+import { syncReplica } from "@/lib/offline/replica";
 
 /**
  * Reconnection parameters for SSE connection.
@@ -84,7 +85,10 @@ export function useLiveMemoRefresh() {
   const hasConnectedOnceRef = useRef(false);
 
   const currentUserName = currentUser?.name;
-  const handleEvent = useCallback((event: SSEChangeEvent) => handleSSEEvent(event, queryClient), [queryClient]);
+  const handleEvent = useCallback(
+    (event: SSEChangeEvent) => handleSSEEvent(event, queryClient, currentUserName),
+    [queryClient, currentUserName],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -156,6 +160,7 @@ export function useLiveMemoRefresh() {
             // Resync active collaborative views after reconnect because the server may have
             // dropped events while the client was disconnected or backpressured.
             invalidateAllLiveQueries(queryClient);
+            void syncReplica(currentUserName);
           }
           hasConnectedOnceRef.current = true;
 
@@ -461,13 +466,15 @@ async function consumeSSEStream(body: ReadableStream<Uint8Array>, signal: AbortS
   }
 }
 
-function handleSSEEvent(event: SSEChangeEvent, queryClient: ReturnType<typeof useQueryClient>) {
+function handleSSEEvent(event: SSEChangeEvent, queryClient: ReturnType<typeof useQueryClient>, currentUserName?: string) {
   switch (event.type) {
     case MEMO_CHANGED_SSE_EVENT_TYPE:
       invalidateLiveMemoQueries(queryClient);
+      void syncReplica(currentUserName);
       break;
     case SPACE_CHANGED_SSE_EVENT_TYPE:
       invalidateAllLiveQueries(queryClient);
+      void syncReplica(currentUserName);
       break;
   }
 }

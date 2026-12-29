@@ -113,9 +113,12 @@ describe("instance ACCESS React Query integration", () => {
     await waitFor(() => expect(screen.getByTestId("profile-access")).toHaveTextContent(String(InstanceAccessMode.PRIVATE)));
     await waitFor(() => expect(screen.getByTestId("setting-access")).toHaveTextContent(String(InstanceAccessMode.PRIVATE)));
 
-    expect(clients.batchGetInstanceSettings).toHaveBeenCalledWith({
-      names: ["instance/settings/GENERAL"],
-    });
+    expect(clients.batchGetInstanceSettings).toHaveBeenCalledWith(
+      {
+        names: ["instance/settings/GENERAL"],
+      },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Make public" }));
     await waitFor(() => expect(screen.getByTestId("profile-access")).toHaveTextContent(String(InstanceAccessMode.PUBLIC)));

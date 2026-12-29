@@ -22,13 +22,24 @@ interface FetchEventLike extends ExtendableEventLike {
 interface MessageEventLike extends ExtendableEventLike {
   data: unknown;
 }
+interface SyncEventLike extends ExtendableEventLike {
+  tag: string;
+}
+interface WindowClientLike {
+  id: string;
+  postMessage(message: unknown): void;
+}
 interface WorkerScope {
   location: Location;
   skipWaiting(): Promise<void>;
-  clients: { claim(): Promise<void>; matchAll(options: { includeUncontrolled: boolean }): Promise<{ id: string }[]> };
+  clients: {
+    claim(): Promise<void>;
+    matchAll(options: { includeUncontrolled?: boolean; type?: string }): Promise<WindowClientLike[]>;
+  };
   addEventListener(type: "install" | "activate", listener: (event: ExtendableEventLike) => void): void;
   addEventListener(type: "fetch", listener: (event: FetchEventLike) => void): void;
   addEventListener(type: "message", listener: (event: MessageEventLike) => void): void;
+  addEventListener(type: "sync", listener: (event: SyncEventLike) => void): void;
 }
 
 const worker = self as unknown as WorkerScope;
@@ -45,6 +56,13 @@ const IMAGE_CACHE = "memos-images";
 const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 /** The most images kept. Beyond it the ones stored first are dropped. */
 const IMAGE_MAX_ENTRIES = 400;
+/**
+ * Non-image attachments (PDFs, audio, documents) kept for offline reading on mobile.
+ * Shares the same sign-out / toggle lifecycle as `IMAGE_CACHE`.
+ */
+const ATTACHMENT_CACHE = "memos-attachments";
+const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+const ATTACHMENT_MAX_ENTRIES = 120;
 /** A refresh answered with one of these means the stored copy must go. */
 const GONE_STATUSES = new Set([401, 403, 404, 410]);
 const INDEX_URL = "/index.html";
@@ -158,6 +176,17 @@ function decodePath(path: string): string | undefined {
   }
 }
 
+worker.addEventListener("sync", (event) => {
+  if (event.tag !== "memos-outbox-sync") return;
+  event.waitUntil(
+    worker.clients.matchAll({ includeUncontrolled: true, type: "window" }).then((clients) => {
+      for (const client of clients) {
+        client.postMessage({ type: "DRAIN_OUTBOX" });
+      }
+    }),
+  );
+});
+
 worker.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
@@ -180,9 +209,13 @@ worker.addEventListener("fetch", (event) => {
     return;
   }
   if (url.pathname.startsWith("/file/attachments/")) {
-    // Seeking media and checking a drawing before replacing it both require the server.
-    if (request.headers.has("range") || request.cache === "no-store" || request.headers.get("Cache-Control") === "no-store") return;
-    event.respondWith(serveImage(event, request));
+    // Checking a drawing before replacing it bypasses the cache explicitly.
+    if (request.cache === "no-store" || request.headers.get("Cache-Control") === "no-store") return;
+    if (request.headers.has("range")) {
+      event.respondWith(serveRangeAttachment(request));
+      return;
+    }
+    event.respondWith(serveAttachment(event, request));
     return;
   }
   if (!isServerPath(url.pathname)) {
@@ -215,29 +248,62 @@ async function serveAsset(event: FetchEventLike, request: Request, pathname: str
   return response;
 }
 
+async function openCacheIfEnabled(name: string): Promise<Cache | undefined> {
+  return navigator.locks?.request(name, { mode: "shared" }, async () => ((await caches.has(name)) ? caches.open(name) : undefined));
+}
+
 /**
- * An attachment image: the stored copy at once, refreshed in the background, because an
- * attachment keeps its address when its content is replaced.
+ * Serves a `Range` request (used by Android Chrome `<audio>` and PDF viewers) from the
+ * cached full attachment when present, falling back to the network otherwise.
  */
-async function serveImage(event: FetchEventLike, request: Request): Promise<Response> {
-  const cache = await navigator.locks?.request(IMAGE_CACHE, { mode: "shared" }, async () =>
-    (await caches.has(IMAGE_CACHE)) ? caches.open(IMAGE_CACHE) : undefined,
-  );
-  if (!cache) return fetch(request);
-  const cached = await cache.match(request.url);
+async function serveRangeAttachment(request: Request): Promise<Response> {
+  const cache = await openCacheIfEnabled(ATTACHMENT_CACHE);
+  const cached = cache ? await cache.match(request.url) : undefined;
+  if (!cached) return fetch(request);
+  const rangeHeader = request.headers.get("range") ?? "";
+  const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+  if (!match) return fetch(request);
+  const buffer = await cached.arrayBuffer();
+  const total = buffer.byteLength;
+  const start = Number(match[1]);
+  const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+  if (start >= total || end < start) {
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+  }
+  const slice = buffer.slice(start, end + 1);
+  const headers = new Headers(cached.headers);
+  headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
+  headers.set("Content-Length", String(slice.byteLength));
+  headers.set("Accept-Ranges", "bytes");
+  return new Response(slice, { status: 206, statusText: "Partial Content", headers });
+}
+
+/**
+ * An attachment (image, PDF, audio, or document): returns the stored copy at once and
+ * refreshes in the background, because an attachment keeps its address when replaced.
+ */
+async function serveAttachment(event: FetchEventLike, request: Request): Promise<Response> {
+  const [imageCache, fileCache] = await Promise.all([openCacheIfEnabled(IMAGE_CACHE), openCacheIfEnabled(ATTACHMENT_CACHE)]);
+  if (!imageCache && !fileCache) return fetch(request);
+  const cachedImage = imageCache ? await imageCache.match(request.url) : undefined;
+  const cachedFile = !cachedImage && fileCache ? await fileCache.match(request.url) : undefined;
+  const cached = cachedImage ?? cachedFile;
+
   const refresh = fetch(request).then(async (response) => {
     try {
-      if (await isStorableImage(response)) {
-        await cache.put(request.url, response.clone());
-        // Only a new address adds an entry; refreshing a stored one leaves the count as it was.
-        if (!cached) event.waitUntil(trimImages(cache));
+      if (imageCache && (await isStorableImage(response))) {
+        await imageCache.put(request.url, response.clone());
+        if (!cachedImage) event.waitUntil(trimCache(imageCache, IMAGE_MAX_ENTRIES));
+      } else if (fileCache && (await isStorableNonImageAttachment(response))) {
+        await fileCache.put(request.url, response.clone());
+        if (!cachedFile) event.waitUntil(trimCache(fileCache, ATTACHMENT_MAX_ENTRIES));
       } else if (response.status === 200 || response.type === "opaque" || GONE_STATUSES.has(response.status)) {
         // The current file is ineligible or inaccessible. Retaining the old bytes would hide the replacement.
-        await cache.delete(request.url);
+        if (imageCache) await imageCache.delete(request.url);
+        if (fileCache) await fileCache.delete(request.url);
       }
     } catch {
-      // A full disk, most likely. The image the server sent is shown all the same; it is
-      // only not kept.
+      // A full disk, most likely. The response the server sent is shown all the same.
     }
     return response;
   });
@@ -246,10 +312,10 @@ async function serveImage(event: FetchEventLike, request: Request): Promise<Resp
   return cached;
 }
 
-/** Keeps the image cache bounded. Keys come back in the order they were first stored. */
-async function trimImages(cache: Cache) {
+/** Keeps a cache bounded. Keys come back in the order they were first stored. */
+async function trimCache(cache: Cache, maxEntries: number) {
   const keys = await cache.keys();
-  for (const key of keys.slice(0, Math.max(0, keys.length - IMAGE_MAX_ENTRIES))) await cache.delete(key);
+  for (const key of keys.slice(0, Math.max(0, keys.length - maxEntries))) await cache.delete(key);
 }
 
 /** Only a complete, same-origin image of a modest size. A redirect to external storage is opaque and is left alone. */
@@ -259,4 +325,17 @@ async function isStorableImage(response: Response): Promise<boolean> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > 0) return declared <= IMAGE_MAX_BYTES;
   return (await response.clone().blob()).size <= IMAGE_MAX_BYTES;
+}
+
+/**
+ * Complete, same-origin non-image attachments (PDFs, audio, text, office docs) up to
+ * 25 MiB. Video streams and opaque external redirects stay online-only.
+ */
+async function isStorableNonImageAttachment(response: Response): Promise<boolean> {
+  if (response.status !== 200 || response.type !== "basic") return false;
+  const ct = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (!ct || ct.startsWith("image/") || ct.startsWith("video/")) return false;
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > 0) return declared <= ATTACHMENT_MAX_BYTES;
+  return (await response.clone().blob()).size <= ATTACHMENT_MAX_BYTES;
 }

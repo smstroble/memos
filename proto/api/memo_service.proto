@@ -66,6 +66,13 @@ service MemoService {
     option (google.api.method_signature) = "name";
   }
 
+  // ListMemoChanges lists incremental memo changes for the authenticated user
+  // since a change log sequence cursor. Returns created/updated memos, deleted
+  // memo names, and the next cursor. Requires authentication.
+  rpc ListMemoChanges(ListMemoChangesRequest) returns (ListMemoChangesResponse) {
+    option (google.api.http) = {get: "/api/memos:changes"};
+  }
+
   // SemanticSearchMemos lists the memos closest in meaning to a phrase or a
   // natural-language description, closest first, among the memos the caller can
   // read. It does not match words; use ListMemos with a content.contains filter
@@ -398,6 +405,12 @@ message UpdateMemoRequest {
   // location.longitude update one field of the location; a memo without a
   // location needs both coordinates.
   google.protobuf.FieldMask update_mask = 2 [(google.api.field_behavior) = REQUIRED];
+
+  // Optional. Client timestamp of when the edit was authored for
+  // last-write-wins (LWW) offline synchronization. When set and older than the
+  // memo's current update_time, the server keeps the newer version and returns
+  // it unchanged.
+  google.protobuf.Timestamp client_write_time = 3 [(google.api.field_behavior) = OPTIONAL];
 }
 
 // Request message for MemoService.DeleteMemo.
@@ -412,6 +425,47 @@ message DeleteMemoRequest {
   // Optional. Currently ignored by the server; deletion always includes the
   // comment subtree.
   bool force = 2 [(google.api.field_behavior) = OPTIONAL];
+
+  // Optional. When true, deleting an already-absent memo succeeds instead of
+  // returning NOT_FOUND, making retried deletes idempotent.
+  bool allow_missing = 3 [(google.api.field_behavior) = OPTIONAL];
+
+  // Optional. Client timestamp of when the deletion was authored for
+  // last-write-wins (LWW) offline synchronization. When set and older than the
+  // memo's current update_time, the newer edit wins and deletion is skipped.
+  google.protobuf.Timestamp client_write_time = 4 [(google.api.field_behavior) = OPTIONAL];
+}
+
+// Request message for MemoService.ListMemoChanges.
+message ListMemoChangesRequest {
+  // Optional. Exclusive lower-bound change sequence cursor from a previous
+  // ListMemoChanges response. Pass 0 to read the latest sequence cursor
+  // without replaying prior entries.
+  int64 since_seq = 1 [(google.api.field_behavior) = OPTIONAL];
+
+  // Optional. Maximum number of change log entries to process per page.
+  // Defaults to 100; values above 500 are coerced to 500.
+  int32 page_size = 2 [(google.api.field_behavior) = OPTIONAL];
+}
+
+// Response message for MemoService.ListMemoChanges.
+message ListMemoChangesResponse {
+  // Memos created or updated since since_seq that still exist.
+  repeated Memo memos = 1;
+
+  // Resource names of memos deleted since since_seq.
+  // Format: memos/{memo}
+  repeated string deleted_memo_names = 2;
+
+  // Change sequence cursor to pass as since_seq on the next incremental call.
+  int64 next_seq = 3;
+
+  // Whether additional change entries remain after next_seq.
+  bool has_more = 4;
+
+  // Whether since_seq predates available log history and a full resync is
+  // required.
+  bool reset_required = 5;
 }
 
 // Request message for MemoService.SemanticSearchMemos.

@@ -6,6 +6,15 @@ import { userKeys, userUsageQueryOptions } from "@/hooks/useUserQueries";
 import { uploadWithSpec } from "@/lib/attachment-upload";
 import { getErrorMessage } from "@/lib/error";
 import {
+  getMutationOutboxRecords,
+  loadMutationOutbox,
+  type MutationOutboxRecord,
+  requestMutationOutboxDrain,
+  setMutationOutboxUser,
+  startMutationOutboxDrain,
+  subscribeMutationOutbox,
+} from "@/lib/offline/mutation-outbox";
+import {
   discardOutboxRecord,
   getOutboxItems,
   isOutboxAvailable,
@@ -18,7 +27,10 @@ import {
   subscribeOutboxElsewhere,
 } from "@/lib/offline/outbox";
 import { requestOutboxDrain, startOutboxDrain } from "@/lib/offline/outbox-drain";
-import { getReachability, subscribeReachability } from "@/lib/offline/reachability";
+import { getReachability, onReachable, subscribeReachability } from "@/lib/offline/reachability";
+import { forgetUnavailableMemo } from "@/lib/offline/reading-copy";
+import { onServiceWorkerSyncWakeup } from "@/lib/offline/register-sw";
+import { deleteReplicaMemos, loadReplica, syncReplica, upsertReplicaMemos } from "@/lib/offline/replica";
 import { showErrorToast, toast } from "@/lib/toast";
 import type { Memo } from "@/types/proto/api/memo_service_pb";
 import { translate } from "@/utils/i18n";
@@ -28,10 +40,21 @@ export function useOutboxItems(): OutboxItem[] {
   return useSyncExternalStore(subscribeOutbox, getOutboxItems, getOutboxItems);
 }
 
+/** The current user's unsent edits and deletes on existing memos, oldest first. */
+export function useMutationOutboxRecords(): MutationOutboxRecord[] {
+  return useSyncExternalStore(subscribeMutationOutbox, getMutationOutboxRecords, getMutationOutboxRecords);
+}
+
 /** The outbox item behind a memo that has not been sent yet, or undefined for any other memo. */
 export function usePendingMemo(name: string): OutboxItem | undefined {
   const getSnapshot = useCallback(() => getOutboxItems().find((item) => item.memo.name === name), [name]);
   return useSyncExternalStore(subscribeOutbox, getSnapshot, getSnapshot);
+}
+
+/** The queued offline mutation (edit/delete) for an existing server memo, if any. */
+export function usePendingMutation(name: string): MutationOutboxRecord | undefined {
+  const getSnapshot = useCallback(() => getMutationOutboxRecords().find((record) => record.memoName === name), [name]);
+  return useSyncExternalStore(subscribeMutationOutbox, getSnapshot, getSnapshot);
 }
 
 const NO_COMMENTS: Memo[] = [];
@@ -74,7 +97,7 @@ export function useShowsAsWaiting(item: OutboxItem | undefined): boolean {
 export interface SyncStatus {
   /** What to tell the user, in one word: nothing, offline, memos waiting, or memos that need them. */
   kind: "synced" | "offline" | "waiting" | "failed";
-  /** Memos saved on this device that will sync by themselves. */
+  /** Memos and changes saved on this device that will sync by themselves. */
   waiting: number;
   /** Memos the server did not accept, which need the user. */
   failed: number;
@@ -84,11 +107,17 @@ export interface SyncStatus {
 /** The one status the app shows: is it offline, and is anything waiting or stuck. */
 export function useSyncStatus(): SyncStatus {
   const items = useOutboxItems();
+  const mutations = useMutationOutboxRecords();
   const unreachable = useReachability() === "unreachable";
-  const failed = items.filter((item) => item.record.state === "rejected").length;
-  const queued = items.filter((item) => item.record.state !== "rejected");
-  const settled = useSettled(queued[0]?.record.createdAt);
-  const waiting = queued.length;
+  const failed = items.filter((item) => item.record.state === "rejected").length + mutations.filter((m) => m.state === "rejected").length;
+  const queuedCreates = items.filter((item) => item.record.state !== "rejected");
+  const queuedMutations = mutations.filter((m) => m.state !== "rejected");
+  const oldestPendingAt = useMemo(() => {
+    const times = [queuedCreates[0]?.record.createdAt, queuedMutations[0]?.clientWriteTime].filter((t): t is number => t !== undefined);
+    return times.length > 0 ? Math.min(...times) : undefined;
+  }, [queuedCreates, queuedMutations]);
+  const settled = useSettled(oldestPendingAt);
+  const waiting = queuedCreates.length + queuedMutations.length;
   const kind = unreachable ? "offline" : failed > 0 ? "failed" : waiting > 0 && settled ? "waiting" : "synced";
   return { kind, waiting, failed, items };
 }
@@ -119,13 +148,16 @@ export function useOutboxActions() {
       [queryClient],
     ),
     /** Tries to sync everything that is waiting, now. */
-    syncNow: useCallback(() => requestOutboxDrain(), []),
+    syncNow: useCallback(() => {
+      requestOutboxDrain();
+      requestMutationOutboxDrain();
+    }, []),
   };
 }
 
 /**
- * Runs the outbox for the signed-in user: loads it, shows only that user's items, and sends
- * them whenever the server answers. Mounted once, at the root.
+ * Runs the outbox, mutation outbox, and local replica delta sync for the signed-in user.
+ * Mounted once, at the root.
  */
 export function useOutboxRuntime(user: string | undefined) {
   const queryClient = useQueryClient();
@@ -142,18 +174,46 @@ export function useOutboxRuntime(user: string | undefined) {
         return;
       }
       if (!spell.current.offline) return;
-      if (getOutboxItems().some((item) => item.record.state !== "rejected")) return;
+      if (
+        getOutboxItems().some((item) => item.record.state !== "rejected") ||
+        getMutationOutboxRecords().some((record) => record.state !== "rejected")
+      ) {
+        return;
+      }
       const { synced } = spell.current;
       spell.current = { offline: false, synced: 0 };
       if (synced > 0) toast.add({ title: translate("offline.back-online", { count: synced }), type: "success" });
     };
     check();
-    const stops = [subscribeReachability(check), subscribeOutbox(check)];
+    const stops = [subscribeReachability(check), subscribeOutbox(check), subscribeMutationOutbox(check)];
     return () => stops.forEach((stopListening) => stopListening());
   }, [user]);
 
   useEffect(() => {
     setOutboxUser(user);
+    setMutationOutboxUser(user);
+  }, [user]);
+
+  // Load the normalized local replica immediately and delta-sync in the background whenever online.
+  useEffect(() => {
+    if (!user) {
+      void loadReplica(undefined);
+      return;
+    }
+    void loadReplica(user).then(() => {
+      if (getReachability() === "online") void syncReplica(user);
+    });
+    const stopReachable = onReachable(() => void syncReplica(user));
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && getReachability() === "online") {
+        void syncReplica(user);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stopReachable();
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [user]);
 
   // The user's size limits, so a memo that is too large is refused when it is saved and not
@@ -167,6 +227,7 @@ export function useOutboxRuntime(user: string | undefined) {
     if (!user) return;
     return subscribeOutboxElsewhere((removed) => {
       if (removed.length === 0) return;
+      void syncReplica(user);
       void queryClient.invalidateQueries({ queryKey: memoKeys.all });
       void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
     });
@@ -189,21 +250,46 @@ export function useOutboxRuntime(user: string | undefined) {
 
   useEffect(() => {
     if (!user) return;
-    let stop: (() => void) | undefined;
+    let stopCreateDrain: (() => void) | undefined;
+    let stopMutationDrain: (() => void) | undefined;
     let cancelled = false;
-    void loadOutbox().then(() => {
+    void Promise.all([loadOutbox(), loadMutationOutbox()]).then(() => {
       if (cancelled) return;
-      stop = startOutboxDrain({
-        onSent: (memo) => {
+      stopCreateDrain = startOutboxDrain({
+        onSent: async (memo) => {
           if (spell.current.offline) spell.current.synced++;
+          await upsertReplicaMemos(user, [memo]);
           return applyCreatedMemo(queryClient, memo, memo.parent);
         },
         upload: (spec, file) => uploadWithSpec(spec, file),
       });
+      stopMutationDrain = startMutationOutboxDrain({
+        onUpdated: async (memo) => {
+          if (spell.current.offline) spell.current.synced++;
+          await upsertReplicaMemos(user, [memo]);
+          queryClient.setQueryData(memoKeys.detail(memo.name), memo);
+          void queryClient.invalidateQueries({ queryKey: memoKeys.lists() });
+          void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
+        },
+        onDeleted: async (memoName) => {
+          if (spell.current.offline) spell.current.synced++;
+          await deleteReplicaMemos([memoName]);
+          await forgetUnavailableMemo(queryClient, memoName);
+          void queryClient.invalidateQueries({ queryKey: memoKeys.lists() });
+          void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
+        },
+      });
+    });
+    const stopSwWakeup = onServiceWorkerSyncWakeup(() => {
+      requestOutboxDrain();
+      requestMutationOutboxDrain();
+      void syncReplica(user);
     });
     return () => {
       cancelled = true;
-      stop?.();
+      stopCreateDrain?.();
+      stopMutationDrain?.();
+      stopSwWakeup();
     };
   }, [user, queryClient]);
 }

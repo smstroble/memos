@@ -5,7 +5,7 @@ import { type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { UserSetting_TagsSettingSchema } from "@/types/proto/api/user_service_pb";
 
-const authState = vi.hoisted(() => ({ hasToken: false }));
+const authState = vi.hoisted(() => ({ hasToken: false, hasStored: false }));
 const clients = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
   listUserSettings: vi.fn(),
@@ -17,6 +17,7 @@ const clients = vi.hoisted(() => ({
 vi.mock("@/auth-state", () => ({
   clearAccessToken: vi.fn(),
   getAccessToken: () => (authState.hasToken ? "token" : undefined),
+  hasStoredToken: () => authState.hasToken || authState.hasStored,
 }));
 
 const readingCopy = vi.hoisted(() => ({
@@ -91,6 +92,7 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 describe("AuthProvider initialization", () => {
   beforeEach(() => {
     authState.hasToken = false;
+    authState.hasStored = false;
     clients.getCurrentUser.mockReset();
     clients.listUserSettings.mockReset();
     clients.getUserSetting.mockReset();
@@ -484,5 +486,64 @@ describe("AuthProvider initialization", () => {
     finishClearing();
     await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("none"));
     expect(readingCopy.saveSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("hydrates immediately from the kept snapshot before network revalidation finishes (expired token cold boot)", async () => {
+    // Access token expired while the phone was offline, so getAccessToken() is null,
+    // while hasStoredToken() is still true and refreshAccessToken() is stalled on lie-fi.
+    authState.hasToken = false;
+    authState.hasStored = true;
+    const pendingRefresh = Promise.withResolvers<void>();
+    vi.mocked(refreshAccessToken).mockReturnValueOnce(pendingRefresh.promise);
+    readingCopy.loadSnapshot.mockResolvedValue({
+      user: "users/alice",
+      value: {
+        currentUser: { name: "users/alice", username: "alice" },
+        userGeneralSetting: { locale: "en" },
+      },
+    });
+
+    render(<Probe />, { wrapper });
+    fireEvent.click(screen.getByRole("button", { name: "initialize" }));
+
+    // Immediately usable from snapshot without waiting for pendingRefresh.
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("users/alice"));
+    expect(screen.getByTestId("initialized")).toHaveTextContent("yes");
+    expect(screen.getByTestId("from-snapshot")).toHaveTextContent("yes");
+    expect(screen.getByTestId("locale")).toHaveTextContent("en");
+
+    // When the server later comes back and confirms the session, state transitions to live.
+    authState.hasToken = true;
+    clients.getCurrentUser.mockResolvedValue({ user: { name: "users/alice", username: "alice" } });
+    clients.listUserSettings.mockResolvedValue({
+      userSettings: [{ value: { case: "generalSetting", value: { locale: "fr" } } }],
+    });
+    pendingRefresh.resolve();
+
+    await waitFor(() => expect(screen.getByTestId("from-snapshot")).toHaveTextContent("no"));
+    expect(screen.getByTestId("locale")).toHaveTextContent("fr");
+  });
+
+  it("signs out an instantaneously hydrated snapshot when background revalidation is refused", async () => {
+    authState.hasToken = true;
+    const pendingUser = Promise.withResolvers<{ user: { name: string } }>();
+    clients.getCurrentUser.mockReturnValueOnce(pendingUser.promise);
+    readingCopy.loadSnapshot.mockResolvedValue({
+      user: "users/alice",
+      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined },
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    render(<Probe />, { wrapper });
+    fireEvent.click(screen.getByRole("button", { name: "initialize" }));
+
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("users/alice"));
+    expect(screen.getByTestId("from-snapshot")).toHaveTextContent("yes");
+
+    pendingUser.reject(new ConnectError("session revoked", Code.Unauthenticated));
+
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("none"));
+    expect(readingCopy.clearReadingCopy).toHaveBeenCalled();
+    expect(clearAccessToken).toHaveBeenCalled();
   });
 });

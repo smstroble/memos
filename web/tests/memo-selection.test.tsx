@@ -119,7 +119,10 @@ it("confirms and deletes each memo once across overlapping pages and does not of
   expect(api.deleteMemo).not.toHaveBeenCalled();
   fireEvent.click(within(dialog).getByRole("button", { name: "common.delete" }));
   await waitFor(() => expect(toast.add).toHaveBeenCalledOnce());
-  expect(api.deleteMemo.mock.calls).toEqual([[{ name: "memos/1" }], [{ name: "memos/2" }]]);
+  expect(api.deleteMemo.mock.calls).toEqual([
+    [expect.objectContaining({ name: "memos/1", allowMissing: true })],
+    [expect.objectContaining({ name: "memos/2", allowMissing: true })],
+  ]);
   expect(toast.add.mock.calls[0][0].actionProps).toBeUndefined();
   expect(screen.queryByText(/memo.batch.selected/)).toBeNull();
 });

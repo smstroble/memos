@@ -17,6 +17,7 @@ import ConfirmDialog from "@/components/ConfirmDialog";
 import { applyMemoBatch, type MemoBatchAction } from "@/hooks/useMemoQueries";
 import { useReachability } from "@/hooks/useReachability";
 import { useSpaces } from "@/hooks/useSpaceQueries";
+import { isMutationOutboxAvailable } from "@/lib/offline/mutation-outbox";
 import type { OutboxItem } from "@/lib/offline/outbox";
 import { showErrorToast, toast } from "@/lib/toast";
 import type { Memo } from "@/types/proto/api/memo_service_pb";
@@ -118,7 +119,8 @@ function SelectionBar({ owner, archived, memos, eligible, onChange, pending, set
   const selectedLabel = t("memo.batch.selected", { count });
   const busy = !!pending;
   const unreachable = useReachability() === "unreachable";
-  const disabled = busy || !memos.length || unreachable;
+  const offlineBlocked = unreachable && !isMutationOutboxAvailable();
+  const disabled = busy || !memos.length || offlineBlocked;
   const action = archived ? "restore" : "archive";
   const label = t(archived ? "common.restore" : "common.archive");
   const Icon = archived ? ArchiveRestoreIcon : ArchiveIcon;
@@ -215,7 +217,7 @@ function SelectionBar({ owner, archived, memos, eligible, onChange, pending, set
               <Menu.Trigger render={<Button variant="ghost" disabled={disabled} icon={<EllipsisIcon />} aria-label={t("common.more")} />} />
               <Menu.Popup side="top" align="end" aria-label={t("common.more")}>
                 {(spaces.length > 0 || memos.some((memo) => memo.space)) && (
-                  <Menu.Item icon={<FolderInputIcon />} onClick={() => setDialog("move")}>
+                  <Menu.Item icon={<FolderInputIcon />} disabled={unreachable} onClick={() => setDialog("move")}>
                     {t("memo.batch.move")}
                   </Menu.Item>
                 )}

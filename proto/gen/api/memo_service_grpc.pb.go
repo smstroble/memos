@@ -25,6 +25,7 @@ const (
 	MemoService_CreateMemo_FullMethodName           = "/memos.api.MemoService/CreateMemo"
 	MemoService_UpdateMemo_FullMethodName           = "/memos.api.MemoService/UpdateMemo"
 	MemoService_DeleteMemo_FullMethodName           = "/memos.api.MemoService/DeleteMemo"
+	MemoService_ListMemoChanges_FullMethodName      = "/memos.api.MemoService/ListMemoChanges"
 	MemoService_SemanticSearchMemos_FullMethodName  = "/memos.api.MemoService/SemanticSearchMemos"
 	MemoService_ListMemoAttachments_FullMethodName  = "/memos.api.MemoService/ListMemoAttachments"
 	MemoService_SetMemoAttachments_FullMethodName   = "/memos.api.MemoService/SetMemoAttachments"
@@ -71,6 +72,10 @@ type MemoServiceClient interface {
 	// replies and their owned resources. It removes incident relations for all
 	// deleted memos. Requires memo management permission.
 	DeleteMemo(ctx context.Context, in *DeleteMemoRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// ListMemoChanges lists incremental memo changes for the authenticated user
+	// since a change log sequence cursor. Returns created/updated memos, deleted
+	// memo names, and the next cursor. Requires authentication.
+	ListMemoChanges(ctx context.Context, in *ListMemoChangesRequest, opts ...grpc.CallOption) (*ListMemoChangesResponse, error)
 	// SemanticSearchMemos lists the memos closest in meaning to a phrase or a
 	// natural-language description, closest first, among the memos the caller can
 	// read. It does not match words; use ListMemos with a content.contains filter
@@ -166,6 +171,16 @@ func (c *memoServiceClient) DeleteMemo(ctx context.Context, in *DeleteMemoReques
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, MemoService_DeleteMemo_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *memoServiceClient) ListMemoChanges(ctx context.Context, in *ListMemoChangesRequest, opts ...grpc.CallOption) (*ListMemoChangesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListMemoChangesResponse)
+	err := c.cc.Invoke(ctx, MemoService_ListMemoChanges_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -342,6 +357,10 @@ type MemoServiceServer interface {
 	// replies and their owned resources. It removes incident relations for all
 	// deleted memos. Requires memo management permission.
 	DeleteMemo(context.Context, *DeleteMemoRequest) (*emptypb.Empty, error)
+	// ListMemoChanges lists incremental memo changes for the authenticated user
+	// since a change log sequence cursor. Returns created/updated memos, deleted
+	// memo names, and the next cursor. Requires authentication.
+	ListMemoChanges(context.Context, *ListMemoChangesRequest) (*ListMemoChangesResponse, error)
 	// SemanticSearchMemos lists the memos closest in meaning to a phrase or a
 	// natural-language description, closest first, among the memos the caller can
 	// read. It does not match words; use ListMemos with a content.contains filter
@@ -407,6 +426,9 @@ func (UnimplementedMemoServiceServer) UpdateMemo(context.Context, *UpdateMemoReq
 }
 func (UnimplementedMemoServiceServer) DeleteMemo(context.Context, *DeleteMemoRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteMemo not implemented")
+}
+func (UnimplementedMemoServiceServer) ListMemoChanges(context.Context, *ListMemoChangesRequest) (*ListMemoChangesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListMemoChanges not implemented")
 }
 func (UnimplementedMemoServiceServer) SemanticSearchMemos(context.Context, *SemanticSearchMemosRequest) (*SemanticSearchMemosResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SemanticSearchMemos not implemented")
@@ -557,6 +579,24 @@ func _MemoService_DeleteMemo_Handler(srv interface{}, ctx context.Context, dec f
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MemoServiceServer).DeleteMemo(ctx, req.(*DeleteMemoRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MemoService_ListMemoChanges_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListMemoChangesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MemoServiceServer).ListMemoChanges(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MemoService_ListMemoChanges_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MemoServiceServer).ListMemoChanges(ctx, req.(*ListMemoChangesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -839,6 +879,10 @@ var MemoService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteMemo",
 			Handler:    _MemoService_DeleteMemo_Handler,
+		},
+		{
+			MethodName: "ListMemoChanges",
+			Handler:    _MemoService_ListMemoChanges_Handler,
 		},
 		{
 			MethodName: "SemanticSearchMemos",

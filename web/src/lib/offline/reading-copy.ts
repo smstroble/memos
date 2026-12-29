@@ -3,14 +3,14 @@ import { getDevicePreferences } from "@/lib/device-preferences";
 import { memosInQueryData, withoutMemo } from "@/lib/memo-collection";
 import { memoNamePrefix } from "@/lib/resource-names";
 import type { UserSetting_TagsSetting } from "@/types/proto/api/user_service_pb";
-import { SNAPSHOT_STORE, VIEWS_STORE, withStore, withTransaction } from "./db";
+import { MEMO_REPLICA_STORE, SNAPSHOT_STORE, SYNC_STATE_STORE, VIEWS_STORE, withStore, withTransaction } from "./db";
 import { getPendingMemo } from "./outbox";
 
 /**
  * The reading copy: what the app last showed, kept in the browser so it can be shown again
  * when the server does not answer. It has three parts: a snapshot of the account and the
  * instance the app last started with, the data of the views that were opened, and the
- * attachment images that were displayed (kept by the service worker).
+ * attachment images and files that were displayed (kept by the service worker).
  *
  * It is a copy, never a source: the server is asked first whenever it answers, and the
  * whole copy can be deleted at any time and downloaded again.
@@ -22,6 +22,8 @@ export const READING_COPY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const READING_COPY_MAX_VIEWS = 200;
 /** The cache of attachment images, filled by the service worker while it exists. */
 const IMAGE_CACHE = "memos-images";
+/** The cache of non-image attachments (PDFs, audio, docs), filled by the service worker while it exists. */
+const ATTACHMENT_CACHE = "memos-attachments";
 /** Bumped when the shape of what is stored changes. */
 const SCHEMA = 1;
 const WRITE_DELAY_MS = 250;
@@ -186,6 +188,7 @@ const isFresh = (time: number) => Date.now() - time <= READING_COPY_MAX_AGE_MS;
  * previous user is deleted first.
  */
 export async function saveSnapshot(kind: SnapshotKind, user: string, value: unknown): Promise<void> {
+  preloadedSnapshots.delete(kind);
   if (kind === "instance") lastInstance = { value };
   if (!isReadingCopyEnabled()) return;
   if (kind === "instance" && viewUser === undefined) {
@@ -251,8 +254,23 @@ export async function updateSnapshotTags(user: string, userTagsSetting: UserSett
   }
 }
 
-/** The snapshot to start from, or undefined when there is none worth showing. */
-export async function loadSnapshot<T>(kind: SnapshotKind): Promise<{ user: string; value: T } | undefined> {
+const preloadedSnapshots = new Map<SnapshotKind, { since: number; promise: Promise<{ user: string; value: unknown } | undefined> }>();
+
+/**
+ * Starts reading the account and instance snapshots from IndexedDB as early as possible
+ * (before React mounts) so snapshot-first startup hydrates without waiting on DB open.
+ */
+export function preloadSnapshots(): void {
+  if (!isReadingCopyEnabled()) return;
+  for (const kind of ["account", "instance"] as const) {
+    if (!preloadedSnapshots.has(kind)) {
+      const since = clearings;
+      preloadedSnapshots.set(kind, { since, promise: readSnapshotFromDB(kind) });
+    }
+  }
+}
+
+async function readSnapshotFromDB<T>(kind: SnapshotKind): Promise<{ user: string; value: T } | undefined> {
   if (!isReadingCopyEnabled()) return undefined;
   // Taken first: any clearing from here on, this page's or another tab's, voids the read.
   const since = clearings;
@@ -266,6 +284,18 @@ export async function loadSnapshot<T>(kind: SnapshotKind): Promise<{ user: strin
   } catch {
     return undefined;
   }
+}
+
+/** The snapshot to start from, or undefined when there is none worth showing. */
+export async function loadSnapshot<T>(kind: SnapshotKind): Promise<{ user: string; value: T } | undefined> {
+  const preloaded = preloadedSnapshots.get(kind);
+  if (preloaded) {
+    preloadedSnapshots.delete(kind);
+    if (preloaded.since === clearings && isReadingCopyEnabled()) {
+      return (await preloaded.promise) as { user: string; value: T } | undefined;
+    }
+  }
+  return readSnapshotFromDB<T>(kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -566,18 +596,22 @@ export async function measureReadingCopy(user: string) {
 
 // The worker takes the same lock while obtaining a handle. A deletion cannot fall
 // between its existence check and open(), which would recreate the cache.
-async function setImageCacheEnabled(enabled: boolean): Promise<void> {
+async function setCacheEnabled(name: string, enabled: boolean): Promise<void> {
   const change = async () => {
-    if (enabled && isReadingCopyEnabled()) await caches.open(IMAGE_CACHE);
-    else await caches.delete(IMAGE_CACHE);
+    if (enabled && isReadingCopyEnabled()) await caches.open(name);
+    else await caches.delete(name);
   };
-  if (navigator.locks) await navigator.locks.request(IMAGE_CACHE, change);
+  if (navigator.locks) await navigator.locks.request(name, change);
   else await change();
 }
 
+async function setImageCacheEnabled(enabled: boolean): Promise<void> {
+  await Promise.all([setCacheEnabled(IMAGE_CACHE, enabled), setCacheEnabled(ATTACHMENT_CACHE, enabled)]);
+}
+
 /**
- * Turns the image cache on or off to match the reading copy. The service worker fills the
- * cache only while it exists, so creating and deleting it here is the whole switch.
+ * Turns the image and attachment caches on or off to match the reading copy. The service worker
+ * fills these caches only while they exist, so creating and deleting them here is the whole switch.
  */
 export async function syncImageCache(signedIn: boolean): Promise<void> {
   if (typeof caches === "undefined") return;
@@ -589,8 +623,8 @@ export async function syncImageCache(signedIn: boolean): Promise<void> {
 }
 
 /**
- * Deletes the whole reading copy: the snapshots, the views and the images. The app shell,
- * which holds no user data, and the outbox, which holds what the server does not have, stay.
+ * Deletes the whole reading copy: the snapshots, the views, the local replica and the cached
+ * attachments. The app shell, which holds no user data, and the outbox stay.
  */
 export function clearReadingCopy(): Promise<void> {
   return runClearing(false);
@@ -601,6 +635,7 @@ export function clearReadingCopy(): Promise<void> {
  * undone: it voids nothing new, so work that waited for it goes ahead on the emptied copy.
  */
 async function runClearing(recovering: boolean): Promise<void> {
+  preloadedSnapshots.clear();
   if (!recovering) {
     clearings++;
     // The other tabs hold the same copy. Their reads and writes under way must not bring it back.
@@ -615,6 +650,8 @@ async function runClearing(recovering: boolean): Promise<void> {
   const work = Promise.allSettled([
     hasDatabase ? withStore(VIEWS_STORE, "readwrite", (store) => store.clear()) : undefined,
     hasDatabase ? withStore(SNAPSHOT_STORE, "readwrite", (store) => store.clear()) : undefined,
+    hasDatabase ? withStore(MEMO_REPLICA_STORE, "readwrite", (store) => store.clear()) : undefined,
+    hasDatabase ? withStore(SYNC_STATE_STORE, "readwrite", (store) => store.clear()) : undefined,
     typeof caches !== "undefined" ? setImageCacheEnabled(false) : undefined,
   ]);
   clearingsUnderWay.add(work);
@@ -633,6 +670,7 @@ async function runClearing(recovering: boolean): Promise<void> {
 
 /** Test seam: forgets everything held in memory, as a fresh page load would. */
 export function resetReadingCopyForTests() {
+  preloadedSnapshots.clear();
   recovery = undefined;
   clearingsUnderWay.clear();
   clearingFailed = false;

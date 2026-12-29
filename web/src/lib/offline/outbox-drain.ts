@@ -318,7 +318,9 @@ async function sendRecord(record: OutboxRecord): Promise<StepResult> {
   wanted.attachments = wanted.attachments.map(({ name }) => create(AttachmentSchema, { name }));
   let memo: Memo;
   try {
-    memo = await memoServiceClient.createMemo(request);
+    memo = await memoServiceClient.createMemo(request, {
+      headers: { "Idempotency-Key": `create:${sent.id}` },
+    });
   } catch (error) {
     if (hasConnectCode(error, Code.AlreadyExists)) return resolveExisting(sent, wanted);
     return handleFailure(sent, error);

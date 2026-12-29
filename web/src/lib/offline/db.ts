@@ -3,10 +3,12 @@
  * Stores are added here as the feature grows; bump DB_VERSION with each new one.
  */
 const DB_NAME = "memos-offline";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 /** Unsent memos and comments, keyed by memo ID. */
 export const OUTBOX_STORE = "outbox";
+/** Unsent edits and deletes on existing server memos, keyed by memo resource name. */
+export const MUTATION_OUTBOX_STORE = "mutation-outbox";
 /** Editor drafts, keyed by account and editing session. */
 export const DRAFTS_STORE = "drafts";
 /** The bytes of draft and unsent files, keyed by attachment ID. */
@@ -15,6 +17,10 @@ export const OUTBOX_FILES_STORE = "outbox-files";
 export const VIEWS_STORE = "views";
 /** The reading copy: the account and instance the app last started with, keyed by kind. */
 export const SNAPSHOT_STORE = "snapshots";
+/** Normalized local replica of the current user's memos and comments, keyed by memo resource name. */
+export const MEMO_REPLICA_STORE = "memo-replica";
+/** Incremental delta sync cursor and bootstrap status per user, keyed by user resource name. */
+export const SYNC_STATE_STORE = "sync-state";
 
 let opening: Promise<IDBDatabase> | undefined;
 
@@ -29,12 +35,17 @@ function openOfflineDatabase(): Promise<IDBDatabase> {
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(OUTBOX_STORE)) db.createObjectStore(OUTBOX_STORE, { keyPath: "id" });
+      if (!db.objectStoreNames.contains(MUTATION_OUTBOX_STORE)) db.createObjectStore(MUTATION_OUTBOX_STORE, { keyPath: "memoName" });
       if (!db.objectStoreNames.contains(OUTBOX_FILES_STORE)) db.createObjectStore(OUTBOX_FILES_STORE, { keyPath: "id" });
       if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
         db.createObjectStore(DRAFTS_STORE, { keyPath: "key" }).createIndex("fileIds", "fileIds", { multiEntry: true });
       }
       if (!db.objectStoreNames.contains(VIEWS_STORE)) db.createObjectStore(VIEWS_STORE, { keyPath: "hash" });
       if (!db.objectStoreNames.contains(SNAPSHOT_STORE)) db.createObjectStore(SNAPSHOT_STORE, { keyPath: "kind" });
+      if (!db.objectStoreNames.contains(MEMO_REPLICA_STORE)) {
+        db.createObjectStore(MEMO_REPLICA_STORE, { keyPath: "name" }).createIndex("user", "user", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(SYNC_STATE_STORE)) db.createObjectStore(SYNC_STATE_STORE, { keyPath: "user" });
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -71,7 +82,7 @@ export function closeOfflineDatabaseForTests() {
 
 // What waits in drafts or the outbox exists nowhere else, so a write to it is flushed to disk before
 // it counts as saved. The reading copy can always be fetched again and keeps the default.
-const STRICT_STORES = new Set([OUTBOX_STORE, OUTBOX_FILES_STORE, DRAFTS_STORE]);
+const STRICT_STORES = new Set([OUTBOX_STORE, MUTATION_OUTBOX_STORE, OUTBOX_FILES_STORE, DRAFTS_STORE]);
 
 /**
  * Runs `run` in one transaction over the named stores and resolves only once the transaction

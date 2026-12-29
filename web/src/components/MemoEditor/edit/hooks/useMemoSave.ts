@@ -3,13 +3,14 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { useNewMemo } from "@/contexts/NewMemoContext";
 import { attachmentKeys } from "@/hooks/useAttachmentQueries";
-import { memoDetailQueryOptions, useCreateMemo, useUpdateMemo } from "@/hooks/useMemoQueries";
+import { findMemoRecord, memoDetailQueryOptions, memoKeys, useCreateMemo, useUpdateMemo } from "@/hooks/useMemoQueries";
 import { userKeys, userUsageQueryOptions } from "@/hooks/useUserQueries";
 import { describeQuota, handleError } from "@/lib/error";
 import { findSizeLimitRefusal } from "@/lib/offline/limits";
+import { applyPendingMutationToMemo, enqueueMemoUpdate, isMutationOutboxAvailable } from "@/lib/offline/mutation-outbox";
 import { canQueueMemo, getOutboxUser, getPendingMemo, updateQueuedMemo } from "@/lib/offline/outbox";
 import { requestOutboxDrain } from "@/lib/offline/outbox-drain";
-import { getReachability } from "@/lib/offline/reachability";
+import { getReachability, isTransportFailure } from "@/lib/offline/reachability";
 import { extractMemoIdFromName } from "@/lib/resource-names";
 import { showErrorToast, toast } from "@/lib/toast";
 import type { Attachment } from "@/types/proto/api/attachment_service_pb";
@@ -78,7 +79,15 @@ export function useMemoSave({
     // A memo headed for the outbox is checked against the size limits now. The server would
     // refuse it all the same, but only when the queue reaches it.
     const user = getOutboxUser();
-    if (user && canQueueMemo() && (!memoName || getPendingMemo(memoName))) {
+    const offlinePersonalEdit = Boolean(
+      memoName &&
+        !getPendingMemo(memoName) &&
+        user &&
+        getReachability() === "unreachable" &&
+        isMutationOutboxAvailable() &&
+        (!baseMemo || baseMemo.creator === user),
+    );
+    if (user && ((canQueueMemo() && (!memoName || getPendingMemo(memoName))) || offlinePersonalEdit)) {
       const limits = queryClient.getQueryData(userUsageQueryOptions(user).queryKey)?.limits;
       const refusal = findSizeLimitRefusal(
         state.content,
@@ -116,15 +125,27 @@ export function useMemoSave({
     };
 
     const operations: MemoSaveOperations = {
-      // The server's current copy, fetched afresh into the detail cache.
+      // The server's current copy, fetched afresh into the detail cache when online,
+      // or read from local caches/replica when offline.
       getMemo: async (name) => {
         // A memo still in the outbox is read from there: the server does not have it.
         const pending = getPendingMemo(name);
         if (pending) return pending;
-        // Part of the save, so it runs even while queries are paused: a save fails, it never hangs.
-        const memo = await queryClient.fetchQuery({ ...memoDetailQueryOptions(name), staleTime: 0, networkMode: "always" });
-        if (!memo) throw new ConnectError("memo not found", Code.NotFound);
-        return memo;
+        const local = findMemoRecord(queryClient, name) ?? baseMemo;
+        if (getReachability() === "unreachable" && local) {
+          return local;
+        }
+        try {
+          // Part of the save, so it runs even while queries are paused: a save fails, it never hangs.
+          const memo = await queryClient.fetchQuery({ ...memoDetailQueryOptions(name), staleTime: 0, networkMode: "always" });
+          if (!memo) throw new ConnectError("memo not found", Code.NotFound);
+          return memo;
+        } catch (error) {
+          if (local && isTransportFailure(error) && user && isMutationOutboxAvailable() && local.creator === user) {
+            return local;
+          }
+          throw error;
+        }
       },
       updateMemo: (update, updateMask) => updateMemo({ update, updateMask }),
       createMemo: (memo, parent, files) => createMemo({ memo, parent, files }),
@@ -135,6 +156,19 @@ export function useMemoSave({
         if (!memo) throw new ConnectError("memo not found", Code.NotFound);
         requestOutboxDrain();
         return memo;
+      },
+      canQueueOfflineUpdate: (name) => {
+        if (!user || getReachability() !== "unreachable" || !isMutationOutboxAvailable()) return false;
+        const existing = findMemoRecord(queryClient, name) ?? baseMemo;
+        return !existing || existing.creator === user;
+      },
+      queueOfflineUpdate: async (update, updateMask, files) => {
+        if (!user || !update.name) throw new ConnectError("memo not found", Code.NotFound);
+        const existing = findMemoRecord(queryClient, update.name) ?? baseMemo;
+        await enqueueMemoUpdate(user, update.name, update, updateMask, files);
+        const patched = existing ? (applyPendingMutationToMemo(existing) ?? { ...existing, ...update }) : ({ ...update } as Memo);
+        queryClient.setQueryData(memoKeys.detail(update.name), patched);
+        return patched;
       },
     };
 

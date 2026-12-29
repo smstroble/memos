@@ -18,9 +18,13 @@ const AuthCallback = lazyWithReload(() => import("@/pages/AuthCallback"));
 const MemoMap = lazyWithReload(() => import("@/pages/Map"));
 const Calendar = lazyWithReload(() => import("@/pages/Calendar"));
 const Home = lazyWithReload(() => import("@/pages/Home"));
-// A signed-in user's Home composes at once, so the page's code arrives together with the
-// editing session's and the composer renders with the page, never after it.
-const ComposingHome = lazyWithReload(() => Promise.all([import("@/pages/Home"), preloadMemoEditing()]).then(([page]) => page));
+// Render the timeline immediately while warming the rich editor chunk in the background,
+// so cold mobile launch never waits on parsing editor dependencies before painting memos.
+const ComposingHome = lazyWithReload(() => {
+  const schedule = typeof requestIdleCallback === "function" ? requestIdleCallback : (fn: () => void) => setTimeout(fn, 50);
+  schedule(() => void preloadMemoEditing());
+  return import("@/pages/Home");
+});
 const Inboxes = lazyWithReload(() => import("@/pages/Inboxes"));
 const MemoDetail = lazyWithReload(() => import("@/pages/MemoDetail"));
 const NotFound = lazyWithReload(() => import("@/pages/NotFound"));

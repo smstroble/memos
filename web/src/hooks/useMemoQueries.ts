@@ -1,5 +1,5 @@
 import { create } from "@bufbuild/protobuf";
-import { FieldMaskSchema } from "@bufbuild/protobuf/wkt";
+import { FieldMaskSchema, timestampFromDate } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError } from "@connectrpc/connect";
 import {
   type Mutation,
@@ -12,26 +12,46 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo as useReactMemo, useSyncExternalStore } from "react";
 import { memoServiceClient } from "@/connect";
 import { attachmentKeys } from "@/hooks/useAttachmentQueries";
 import { memoShareKeys } from "@/hooks/useMemoShareQueries";
+import { useReachability } from "@/hooks/useReachability";
 import { userKeys } from "@/hooks/useUserQueries";
 import { buildMemoCommentsFilter, buildMemoNamesFilter } from "@/lib/cel-filter";
 import { DEFAULT_LIST_MEMOS_PAGE_SIZE } from "@/lib/constants";
 import { ERROR_REASON_MEMO_SHARE_CONFLICT, hasErrorReason } from "@/lib/error";
 import { extractMemoTags } from "@/lib/memo-ast";
 import { isMemo, mapMemoCollection, memosInQueryData } from "@/lib/memo-collection";
+import { canEvaluateCELFilter, isPersonalQueryFilter, queryLocalMemos } from "@/lib/offline/local-query";
+import {
+  applyPendingMutationToMemo,
+  enqueueMemoDelete,
+  enqueueMemoUpdate,
+  isMutationOutboxAvailable,
+  isPendingDelete,
+  subscribeMutationOutbox,
+} from "@/lib/offline/mutation-outbox";
 import { canQueueMemo, enqueueMemo, getOutboxUser, getPendingMemo, type QueuedFile, subscribeOutbox } from "@/lib/offline/outbox";
 import { requestOutboxDrain } from "@/lib/offline/outbox-drain";
-import { getReachability, onReachable } from "@/lib/offline/reachability";
+import { getReachability, isTransportFailure, onReachable } from "@/lib/offline/reachability";
 import { forgetUnavailableMemo } from "@/lib/offline/reading-copy";
+import {
+  deleteReplicaMemos,
+  getReplicaLastSyncedAt,
+  getReplicaMemo,
+  getReplicaMemos,
+  isReplicaReady,
+  subscribeReplica,
+  upsertReplicaMemos,
+} from "@/lib/offline/replica";
 import { shouldRetry } from "@/lib/query-client";
 import { State } from "@/types/proto/api/common_pb";
 import type { ListMemosRequest, Memo, Reaction, SemanticSearchMemosRequest } from "@/types/proto/api/memo_service_pb";
 import {
   CreateMemoRequestSchema,
   ListMemosRequestSchema,
+  ListMemosResponseSchema,
   MemoSchema,
   SemanticSearchMemosRequestSchema,
 } from "@/types/proto/api/memo_service_pb";
@@ -55,17 +75,24 @@ export const memoDetailQueryOptions = (name: string) =>
   queryOptions({
     queryKey: memoKeys.detail(name),
     queryFn: async ({ client, signal }) => {
+      if (isPendingDelete(name)) return null;
       // A memo still in the outbox does not exist on the server yet. Asking for it would
       // answer NotFound, and the code below would then strip it from every cached view.
       const pending = getPendingMemo(name);
       if (pending) return pending;
       try {
-        return await memoServiceClient.getMemo({ name }, { signal });
+        const fetched = await memoServiceClient.getMemo({ name }, { signal });
+        const user = getOutboxUser();
+        if (user && fetched.creator === user) {
+          void upsertReplicaMemos(user, [fetched]);
+        }
+        return applyPendingMutationToMemo(fetched);
       } catch (error) {
         if (!isMemoUnavailableError(error)) throw error;
         // Store a content-free result, replacing any formerly readable detail.
         // Remove copies and snippets so collection fallbacks cannot revive them.
         await forgetUnavailableMemo(client, name);
+        void deleteReplicaMemos([name]);
         return null;
       }
     },
@@ -107,15 +134,15 @@ const MEMO_QUERY_ROOTS = [memoKeys.all, memoShareKeys.all] as const;
  * a memo the page already shows. A detail cached as unavailable (`null`) wins.
  */
 export function findMemoInCollectionQueries(queryClient: QueryClient, name: string, freshOnly = false): Memo | undefined {
-  if (queryClient.getQueryData(memoKeys.detail(name)) === null) return undefined;
+  if (isPendingDelete(name) || queryClient.getQueryData(memoKeys.detail(name)) === null) return undefined;
   for (const [key, data] of queryClient.getQueriesData<unknown>({ queryKey: memoKeys.all })) {
     if (isMemo(data)) continue;
     const state = queryClient.getQueryState(key);
     if (freshOnly && (!state || state.isInvalidated || state.dataUpdatedAt < Date.now() - 10_000)) continue;
     const memo = findMemoInQueryData(data, name);
-    if (memo) return memo;
+    if (memo) return applyPendingMutationToMemo(memo) ?? undefined;
   }
-  return undefined;
+  return freshOnly ? undefined : getReplicaMemo(name);
 }
 
 /**
@@ -124,7 +151,7 @@ export function findMemoInCollectionQueries(queryClient: QueryClient, name: stri
  * unavailable, `undefined` when no query holds it.
  */
 export function findMemoRecord(queryClient: QueryClient, name: string): Memo | null | undefined {
-  if (queryClient.getQueryData(memoKeys.detail(name)) === null) return null;
+  if (isPendingDelete(name) || queryClient.getQueryData(memoKeys.detail(name)) === null) return null;
   // A memo still in the outbox is in no query: it is read from the outbox itself, at once,
   // with no request. That matters most while the server is unreachable and queries are paused.
   const pending = getPendingMemo(name);
@@ -141,7 +168,8 @@ export function findMemoRecord(queryClient: QueryClient, name: string): Memo | n
       }
     }
   }
-  return found;
+  if (found) return applyPendingMutationToMemo(found);
+  return getReplicaMemo(name);
 }
 
 function patchMemoInCollectionQueries(queryClient: QueryClient, update: MemoPatch) {
@@ -174,9 +202,13 @@ function subscribeMemoRecords(client: QueryClient, notify: () => void) {
     if (MEMO_QUERY_ROOTS.some((key) => key[0] === event.query.queryKey[0])) notify();
   });
   const unsubscribeOutbox = subscribeOutbox(notify);
+  const unsubscribeMutations = subscribeMutationOutbox(notify);
+  const unsubscribeReplica = subscribeReplica(notify);
   return () => {
     unsubscribeCache();
     unsubscribeOutbox();
+    unsubscribeMutations();
+    unsubscribeReplica();
   };
 }
 
@@ -360,17 +392,52 @@ export function useMemoLookup(name: string, options?: { enabled?: boolean }) {
 }
 
 export function useMemos(request: Partial<ListMemosRequest> = {}) {
-  return useQuery({
+  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const unreachable = useReachability() === "unreachable";
+  const query = useQuery({
     queryKey: memoKeys.list(request),
     queryFn: async () => {
       const response = await memoServiceClient.listMemos(create(ListMemosRequestSchema, request as Record<string, unknown>));
       return response;
     },
   });
+
+  const user = getOutboxUser();
+  const targetState = request.state ?? State.NORMAL;
+  const canServeLocal = Boolean(
+    user && isReplicaReady(user) && isPersonalQueryFilter(request.filter, user, targetState) && canEvaluateCELFilter(request.filter),
+  );
+  const useLocal = canServeLocal && (unreachable || query.data === undefined);
+
+  const data = useReactMemo(() => {
+    if (useLocal) {
+      const memos = queryLocalMemos(replicaMemos, { state: targetState, filter: request.filter, orderBy: request.orderBy });
+      return create(ListMemosResponseSchema, { memos, nextPageToken: "" });
+    }
+    if (!query.data) return undefined;
+    const patched = query.data.memos.map(applyPendingMutationToMemo).filter((m): m is Memo => m !== null);
+    return { ...query.data, memos: patched };
+  }, [useLocal, replicaMemos, targetState, request.filter, request.orderBy, query.data]);
+
+  if (useLocal) {
+    return {
+      ...query,
+      data,
+      isLoading: false,
+      isPending: false,
+      isError: false,
+      error: null,
+      dataUpdatedAt: getReplicaLastSyncedAt() || query.dataUpdatedAt,
+    };
+  }
+  return { ...query, data };
 }
 
 export function useInfiniteMemos(request: Partial<ListMemosRequest> = {}, options?: { enabled?: boolean }) {
-  return useInfiniteQuery({
+  const enabled = options?.enabled ?? true;
+  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const unreachable = useReachability() === "unreachable";
+  const query = useInfiniteQuery({
     queryKey: memoKeys.list(request),
     queryFn: async ({ pageParam, signal }) => {
       const response = await memoServiceClient.listMemos(
@@ -386,8 +453,50 @@ export function useInfiniteMemos(request: Partial<ListMemosRequest> = {}, option
     getNextPageParam: (lastPage) => lastPage.nextPageToken || undefined,
     staleTime: 1000 * 60,
     gcTime: 1000 * 60 * 5,
-    enabled: options?.enabled ?? true,
+    enabled,
   });
+
+  const user = getOutboxUser();
+  const targetState = request.state ?? State.NORMAL;
+  const canServeLocal =
+    enabled &&
+    Boolean(
+      user && isReplicaReady(user) && isPersonalQueryFilter(request.filter, user, targetState) && canEvaluateCELFilter(request.filter),
+    );
+  const useLocal = canServeLocal && (unreachable || query.data === undefined);
+
+  const data = useReactMemo(() => {
+    if (useLocal) {
+      const memos = queryLocalMemos(replicaMemos, { state: targetState, filter: request.filter, orderBy: request.orderBy });
+      return {
+        pages: [create(ListMemosResponseSchema, { memos, nextPageToken: "" })],
+        pageParams: [""],
+      };
+    }
+    if (!query.data) return undefined;
+    return {
+      ...query.data,
+      pages: query.data.pages.map((page) => ({
+        ...page,
+        memos: page.memos.map(applyPendingMutationToMemo).filter((m): m is Memo => m !== null),
+      })),
+    };
+  }, [useLocal, replicaMemos, targetState, request.filter, request.orderBy, query.data]);
+
+  if (useLocal) {
+    return {
+      ...query,
+      data,
+      isLoading: false,
+      isPending: false,
+      isError: false,
+      isPaused: false,
+      hasNextPage: false,
+      error: null,
+      dataUpdatedAt: getReplicaLastSyncedAt() || query.dataUpdatedAt,
+    };
+  }
+  return { ...query, data };
 }
 
 /**
@@ -461,6 +570,10 @@ function refreshMemoLists(client: QueryClient, includeRelated = false) {
  */
 export async function applyCreatedMemo(queryClient: QueryClient, newMemo: Memo, parent?: string): Promise<void> {
   queryClient.setQueryData(memoKeys.detail(newMemo.name), newMemo);
+  const user = getOutboxUser();
+  if (user && newMemo.creator === user) {
+    void upsertReplicaMemos(user, [newMemo]);
+  }
   if (parent) {
     // The parent's comment list and its comment count.
     void queryClient.invalidateQueries({ queryKey: memoKeys.comments(parent) });
@@ -573,11 +686,40 @@ function updateMemoOptions(queryClient: QueryClient, name: string | undefined, b
     mutationKey,
     mutationFn: async (variables: { update: Partial<Memo>; updateMask: string[] }) => {
       await memoUpdateTurn(queryClient, mutationKey, variables);
-      const memo = await memoServiceClient.updateMemo({
-        memo: create(MemoSchema, variables.update as Record<string, unknown>),
-        updateMask: create(FieldMaskSchema, { paths: variables.updateMask }),
-      });
-      return memo;
+      const targetName = variables.update.name;
+      const user = getOutboxUser();
+      const existing = targetName ? (findMemoRecord(queryClient, targetName) ?? undefined) : undefined;
+      const ownsTarget = !existing || existing.creator === user;
+      const canQueueOffline = Boolean(
+        user && targetName && isMutationOutboxAvailable() && ownsTarget && !variables.updateMask.includes("space"),
+      );
+
+      const queueLocally = async (): Promise<Memo> => {
+        await enqueueMemoUpdate(user!, targetName!, variables.update, variables.updateMask);
+        const base = existing ?? create(MemoSchema, { name: targetName, creator: user });
+        return applyPendingMutationToMemo(base) ?? { ...base, ...variables.update };
+      };
+
+      if (canQueueOffline && getReachability() === "unreachable") {
+        return await queueLocally();
+      }
+
+      try {
+        const memo = await memoServiceClient.updateMemo({
+          memo: create(MemoSchema, variables.update as Record<string, unknown>),
+          updateMask: create(FieldMaskSchema, { paths: variables.updateMask }),
+          clientWriteTime: timestampFromDate(new Date()),
+        });
+        if (user && memo.creator === user) {
+          void upsertReplicaMemos(user, [memo]);
+        }
+        return memo;
+      } catch (error) {
+        if (canQueueOffline && isTransportFailure(error)) {
+          return await queueLocally();
+        }
+        throw error;
+      }
     },
     onMutate: async ({ update, updateMask }): Promise<MemoUpdateContext> => {
       if (updateMask.includes("space")) return {};
@@ -659,8 +801,31 @@ export function useDeleteMemo() {
 function deleteMemoOptions(queryClient: QueryClient, batch = false) {
   return mutationOptions({
     mutationFn: async (name: string) => {
-      await memoServiceClient.deleteMemo({ name });
-      return name;
+      const user = getOutboxUser();
+      const existing = findMemoRecord(queryClient, name);
+      const ownsTarget = !existing || existing.creator === user;
+      const canQueueOffline = Boolean(user && isMutationOutboxAvailable() && ownsTarget);
+
+      if (canQueueOffline && getReachability() === "unreachable") {
+        await enqueueMemoDelete(user!, name);
+        return name;
+      }
+
+      try {
+        await memoServiceClient.deleteMemo({
+          name,
+          allowMissing: true,
+          clientWriteTime: timestampFromDate(new Date()),
+        });
+        void deleteReplicaMemos([name]);
+        return name;
+      } catch (error) {
+        if (canQueueOffline && isTransportFailure(error)) {
+          await enqueueMemoDelete(user!, name);
+          return name;
+        }
+        throw error;
+      }
     },
     onSuccess: async (name) => {
       await queryClient.cancelQueries({
@@ -686,8 +851,10 @@ export async function applyMemoBatch(client: QueryClient, owner: string, action:
   const succeeded: string[] = [];
   const failed: string[] = [];
   let shareConflict = false;
+  const touchesSpace = action.type === "update" && action.updates.some((update) => update.space !== undefined);
+  const allowOffline = isMutationOutboxAvailable() && !touchesSpace;
   for (const [index, name] of names.entries()) {
-    if (getOutboxUser() !== owner || getReachability() === "unreachable") {
+    if (getOutboxUser() !== owner || (!allowOffline && getReachability() === "unreachable")) {
       failed.push(...names.slice(index));
       break;
     }
@@ -707,7 +874,6 @@ export async function applyMemoBatch(client: QueryClient, owner: string, action:
     }
   }
   // Space writes defer even their error refresh. Recheck references and lookups once for the whole batch.
-  const touchesSpace = action.type === "update" && action.updates.some((update) => update.space !== undefined);
   if (succeeded.length || touchesSpace) {
     await refreshAfterMemoUpdates(client, ["memo-update"], () => {
       if (getOutboxUser() === owner) return refreshMemoLists(client, touchesSpace);
@@ -718,7 +884,10 @@ export async function applyMemoBatch(client: QueryClient, owner: string, action:
 
 /** The comments directly on memo `name`, newest first: the memos whose parent it is. */
 export function useMemoComments(name: string, options?: { enabled?: boolean; pageSize?: number }) {
-  return useQuery({
+  const enabled = options?.enabled ?? true;
+  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const unreachable = useReachability() === "unreachable";
+  const query = useQuery({
     queryKey: [...memoKeys.comments(name), options?.pageSize ?? 0],
     queryFn: async () => {
       const response = await memoServiceClient.listMemos(
@@ -729,16 +898,44 @@ export function useMemoComments(name: string, options?: { enabled?: boolean; pag
       );
       return response;
     },
-    enabled: options?.enabled ?? true,
+    enabled,
     staleTime: 1000 * 60, // 1 minute
   });
+
+  const user = getOutboxUser();
+  const canServeLocal = enabled && Boolean(user && isReplicaReady(user) && getReplicaMemo(name)?.creator === user);
+  const useLocal = canServeLocal && (unreachable || query.data === undefined);
+
+  const data = useReactMemo(() => {
+    if (useLocal) {
+      const memos = queryLocalMemos(replicaMemos, {
+        state: State.NORMAL,
+        filter: buildMemoCommentsFilter(name),
+        orderBy: "create_time desc",
+      });
+      return create(ListMemosResponseSchema, { memos, nextPageToken: "" });
+    }
+    if (!query.data) return undefined;
+    return {
+      ...query.data,
+      memos: query.data.memos.map(applyPendingMutationToMemo).filter((m): m is Memo => m !== null),
+    };
+  }, [useLocal, replicaMemos, name, query.data]);
+
+  if (useLocal) {
+    return { ...query, data, isLoading: false, isPending: false, isError: false, error: null };
+  }
+  return { ...query, data };
 }
 
 // useInfiniteMemoComments paginates through every comment via nextPageToken, instead of
 // stopping at the server's default page size (the cause of comments being truncated to 10).
 export function useInfiniteMemoComments(name: string, options?: { enabled?: boolean; pageSize?: number }) {
+  const enabled = options?.enabled ?? true;
   const pageSize = options?.pageSize ?? DEFAULT_LIST_MEMOS_PAGE_SIZE;
-  return useInfiniteQuery({
+  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const unreachable = useReachability() === "unreachable";
+  const query = useInfiniteQuery({
     queryKey: [...memoKeys.comments(name), "infinite", pageSize],
     queryFn: async ({ pageParam }) => {
       const response = await memoServiceClient.listMemos(
@@ -753,7 +950,36 @@ export function useInfiniteMemoComments(name: string, options?: { enabled?: bool
     initialPageParam: "",
     getNextPageParam: (lastPage) => lastPage.nextPageToken || undefined,
     select: (data) => data.pages.flatMap((page) => page.memos),
-    enabled: options?.enabled ?? true,
+    enabled,
     staleTime: 1000 * 60, // 1 minute
   });
+
+  const user = getOutboxUser();
+  const canServeLocal = enabled && Boolean(user && isReplicaReady(user) && getReplicaMemo(name)?.creator === user);
+  const useLocal = canServeLocal && (unreachable || query.data === undefined);
+
+  const data = useReactMemo(() => {
+    if (useLocal) {
+      return queryLocalMemos(replicaMemos, {
+        state: State.NORMAL,
+        filter: buildMemoCommentsFilter(name),
+        orderBy: "create_time desc",
+      });
+    }
+    if (!query.data) return undefined;
+    return query.data.map(applyPendingMutationToMemo).filter((m): m is Memo => m !== null);
+  }, [useLocal, replicaMemos, name, query.data]);
+
+  if (useLocal) {
+    return {
+      ...query,
+      data,
+      isLoading: false,
+      isPending: false,
+      isError: false,
+      hasNextPage: false,
+      error: null,
+    };
+  }
+  return { ...query, data };
 }

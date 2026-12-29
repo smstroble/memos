@@ -19,11 +19,13 @@ import { cacheService } from "@/components/MemoEditor/edit/services/cacheService
 import { useAppSidebar } from "@/contexts/AppSidebarContext";
 import { useAuth } from "@/contexts/AuthContext";
 import useCurrentUser from "@/hooks/useCurrentUser";
-import { useOutboxItems } from "@/hooks/useOutbox";
+import { useMutationOutboxRecords, useOutboxItems } from "@/hooks/useOutbox";
 import { useUnreadInbox } from "@/hooks/useUnreadInbox";
 import { useUpdateUserGeneralSetting } from "@/hooks/useUserQueries";
 import { locales } from "@/i18n";
+import { discardMutationOutboxForUser, getMutationOutboxRecords, loadMutationOutbox } from "@/lib/offline/mutation-outbox";
 import { discardOutboxForUser, getOutboxItems, loadOutbox } from "@/lib/offline/outbox";
+import { clearReplica } from "@/lib/offline/replica";
 import { cn } from "@/lib/utils";
 import { Routes } from "@/router";
 import { buildAuthRoute } from "@/utils/auth-redirect";
@@ -174,21 +176,24 @@ const UserMenu = ({ onClose }: { onClose: () => void }) => {
 
   // Drafts and queued items can be the only copies. Ask before discarding either.
   const [draftCount, setDraftCount] = useState(0);
-  const unsentCount = useOutboxItems().length + draftCount;
+  const unsentCount = useOutboxItems().length + useMutationOutboxRecords().length + draftCount;
   const [confirmingSignOut, setConfirmingSignOut] = useState(false);
 
   // What is unsent is only known once the outbox has been read, which a quick click can beat.
   const askOrSignOut = async () => {
-    await loadOutbox();
+    await Promise.all([loadOutbox(), loadMutationOutbox()]);
     const drafts = currentUser ? await cacheService.countForSignOut(currentUser.name) : 0;
     setDraftCount(drafts);
-    if (drafts + getOutboxItems().length > 0) setConfirmingSignOut(true);
+    if (drafts + getOutboxItems().length + getMutationOutboxRecords().length > 0) setConfirmingSignOut(true);
     else await handleSignOut();
   };
 
   const handleSignOut = async () => {
-    await loadOutbox();
-    if (currentUser) await discardOutboxForUser(currentUser.name);
+    await Promise.all([loadOutbox(), loadMutationOutbox()]);
+    if (currentUser) {
+      await Promise.all([discardOutboxForUser(currentUser.name), discardMutationOutboxForUser(currentUser.name)]);
+    }
+    await clearReplica();
     try {
       if (currentUser) await cacheService.discardOnSignOut(currentUser.name);
     } catch (error) {

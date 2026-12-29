@@ -21,6 +21,8 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { useReachability } from "@/hooks/useReachability";
+import { isMutationOutboxAvailable } from "@/lib/offline/mutation-outbox";
+import { getOutboxUser } from "@/lib/offline/outbox";
 import { State } from "@/types/proto/api/common_pb";
 import { useTranslate } from "@/utils/i18n";
 import { createMemoNavigationState } from "../MemoView/navigation";
@@ -40,11 +42,14 @@ const MENU_ROW_CLASSES = menuClasses();
 const MemoActionMenu = (props: MemoActionMenuProps) => {
   const { memo, parentPage, readonly } = props;
   const t = useTranslate();
-  // Changing a saved memo needs the server. While the app is offline those actions stay in
-  // place, disabled, and a note at the foot of the menu says why; hiding them would look like
-  // a bug. The note is at the foot because it is about the menu, not about its first item.
+  const currentUserName = getOutboxUser();
+  // Personal memos can be edited, pinned, archived, restored, and deleted offline via the
+  // durable mutation outbox. Actions stay disabled offline only for other members' memos or
+  // browsers where IndexedDB is unavailable.
   const unreachable = useReachability() === "unreachable";
-  const pausedNote = unreachable ? (
+  const canMutateOffline = Boolean(currentUserName && memo.creator === currentUserName && isMutationOutboxAvailable());
+  const actionsDisabled = unreachable && !canMutateOffline;
+  const pausedNote = actionsDisabled ? (
     <>
       <Menu.Separator />
       <p className="flex max-w-56 items-start gap-1.5 px-2 py-1.5 mu-caption text-mu-text-secondary">
@@ -112,13 +117,13 @@ const MemoActionMenu = (props: MemoActionMenuProps) => {
   );
 
   const selectItem = props.onSelect && !isComment && (
-    <Menu.Item onClick={props.onSelect} icon={<CircleCheckIcon />} disabled={unreachable}>
+    <Menu.Item onClick={props.onSelect} icon={<CircleCheckIcon />} disabled={actionsDisabled}>
       {t("memo.batch.select")}
     </Menu.Item>
   );
 
   const deleteItem = (
-    <Menu.Item onClick={handleDeleteMemoClick} icon={<TrashIcon />} danger disabled={unreachable}>
+    <Menu.Item onClick={handleDeleteMemoClick} icon={<TrashIcon />} danger disabled={actionsDisabled}>
       {t("common.delete")}
     </Menu.Item>
   );
@@ -137,7 +142,7 @@ const MemoActionMenu = (props: MemoActionMenuProps) => {
       return (
         <>
           {selectItem}
-          <Menu.Item onClick={handleToggleMemoStatusClick} icon={<ArchiveRestoreIcon />} disabled={unreachable}>
+          <Menu.Item onClick={handleToggleMemoStatusClick} icon={<ArchiveRestoreIcon />} disabled={actionsDisabled}>
             {t("common.restore")}
           </Menu.Item>
           <Menu.Separator />
@@ -149,17 +154,17 @@ const MemoActionMenu = (props: MemoActionMenuProps) => {
 
     return (
       <>
-        <Menu.Item onClick={handleEditMemoClick} icon={<Edit3Icon />} disabled={unreachable}>
+        <Menu.Item onClick={handleEditMemoClick} icon={<Edit3Icon />} disabled={actionsDisabled}>
           {t("common.edit")}
         </Menu.Item>
         {/* One task action at a time: finish the open tasks, or reset a finished list. */}
         {hasTaskList &&
           (hasOpenTasks ? (
-            <Menu.Item onClick={handleCheckAllTaskListItemsClick} icon={<CheckCheckIcon />} disabled={unreachable}>
+            <Menu.Item onClick={handleCheckAllTaskListItemsClick} icon={<CheckCheckIcon />} disabled={actionsDisabled}>
               {t("memo.task-actions.check-all")}
             </Menu.Item>
           ) : (
-            <Menu.Item onClick={handleUncheckAllTaskListItemsClick} icon={<ListRestartIcon />} disabled={unreachable}>
+            <Menu.Item onClick={handleUncheckAllTaskListItemsClick} icon={<ListRestartIcon />} disabled={actionsDisabled}>
               {t("memo.task-actions.uncheck-all")}
             </Menu.Item>
           ))}
@@ -171,11 +176,11 @@ const MemoActionMenu = (props: MemoActionMenuProps) => {
             <Menu.Item
               onClick={handleTogglePinMemoBtnClick}
               icon={memo.pinned ? <BookmarkMinusIcon /> : <BookmarkPlusIcon />}
-              disabled={unreachable}
+              disabled={actionsDisabled}
             >
               {memo.pinned ? t("common.unpin") : t("common.pin")}
             </Menu.Item>
-            <Menu.Item onClick={handleToggleMemoStatusClick} icon={<ArchiveIcon />} disabled={unreachable}>
+            <Menu.Item onClick={handleToggleMemoStatusClick} icon={<ArchiveIcon />} disabled={actionsDisabled}>
               {t("common.archive")}
             </Menu.Item>
           </>
