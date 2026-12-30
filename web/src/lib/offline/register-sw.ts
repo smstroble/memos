@@ -79,6 +79,19 @@ async function register() {
   }
 }
 
+const OUTBOX_SYNC_TAG = "memos-outbox-sync";
+
+/** Registers Background Sync when available so queued outbox changes flush on reconnect. */
+export function registerBackgroundSync(): void {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+  void navigator.serviceWorker.ready
+    .then((reg) => {
+      const syncManager = (reg as ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }).sync;
+      return syncManager?.register(OUTBOX_SYNC_TAG);
+    })
+    .catch(() => undefined);
+}
+
 const syncWakeListeners = new Set<() => void>();
 
 /** Calls `listener` when the service worker wakes this tab after a Background Sync event. */

@@ -1,5 +1,7 @@
+import { Code, ConnectError } from "@connectrpc/connect";
 import { useEffect } from "react";
 import { FOCUS_TOKEN_EXPIRY_BUFFER_MS, hasStoredToken, isTokenExpired } from "@/auth-state";
+import { redirectOnAuthFailure } from "@/utils/auth-redirect";
 
 /**
  * Hook that proactively refreshes the access token when the tab becomes visible
@@ -33,8 +35,11 @@ export function useTokenRefreshOnFocus(refreshFn: () => Promise<void>, enabled: 
           await refreshFn();
           console.debug("[useTokenRefreshOnFocus] Token refreshed successfully");
         } catch (error) {
-          // Don't block - let the normal auth interceptor handle it
-          // The user will be redirected if refresh fails
+          if (error instanceof ConnectError && error.code === Code.Unauthenticated) {
+            redirectOnAuthFailure();
+            return;
+          }
+          // Non-refusal error: keep session intact and let normal retry/interceptor handle it.
           console.error("[useTokenRefreshOnFocus] Failed to refresh token:", error);
         }
       }

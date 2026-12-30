@@ -1,3 +1,4 @@
+import { Code, ConnectError } from "@connectrpc/connect";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { getRequestToken, refreshAccessToken } from "@/connect";
@@ -8,6 +9,7 @@ import { spaceKeys } from "@/hooks/useSpaceQueries";
 import { userKeys } from "@/hooks/useUserQueries";
 import { reachabilityFetch } from "@/lib/offline/reachability";
 import { syncReplica } from "@/lib/offline/replica";
+import { redirectOnAuthFailure } from "@/utils/auth-redirect";
 
 /**
  * Reconnection parameters for SSE connection.
@@ -78,13 +80,13 @@ type SSESyncMessage =
  *
  * This enables real-time updates across all open instances of the app.
  */
-export function useLiveMemoRefresh() {
+export function useLiveMemoRefresh(enabled = true) {
   const queryClient = useQueryClient();
   const { currentUser } = useAuth();
   const retryDelayRef = useRef(INITIAL_RETRY_DELAY_MS);
   const hasConnectedOnceRef = useRef(false);
 
-  const currentUserName = currentUser?.name;
+  const currentUserName = enabled ? currentUser?.name : undefined;
   const handleEvent = useCallback(
     (event: SSEChangeEvent) => handleSSEEvent(event, queryClient, currentUserName),
     [queryClient, currentUserName],
@@ -136,7 +138,16 @@ export function useLiveMemoRefresh() {
 
           if (response.status === 401) {
             await cancelResponseBody(response);
-            await refreshAccessToken();
+            try {
+              await refreshAccessToken();
+            } catch (refreshError) {
+              if (refreshError instanceof ConnectError && refreshError.code === Code.Unauthenticated) {
+                redirectOnAuthFailure();
+                publishStatus("disconnected");
+                return;
+              }
+              throw refreshError;
+            }
             token = await getRequestToken();
             if (!token) {
               throw new Error("SSE connection failed: missing token after refresh");
@@ -285,6 +296,9 @@ export function useLiveMemoRefresh() {
           if (message.status === "connected") {
             if (hasConnectedOnceRef.current) {
               invalidateAllLiveQueries(queryClient);
+              if (currentUserName) {
+                void syncReplica(currentUserName);
+              }
             }
             hasConnectedOnceRef.current = true;
           }

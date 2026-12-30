@@ -36,7 +36,13 @@ vi.mock("@/utils/i18n", () => ({
 }));
 vi.mock("@/hooks/useCurrentUser", () => ({ default: () => ({ name: "users/alice" }) }));
 vi.mock("@/hooks/useCanManageMemo", () => ({ useCanManageMemo: () => true }));
-vi.mock("@/hooks/useOutbox", () => ({ usePendingMemo: () => state.pending }));
+vi.mock("@/hooks/useOutbox", () => ({
+  usePendingMemo: () => state.pending,
+  usePendingMutation: () => undefined,
+  useMutationOutboxAvailable: () => false,
+  useOutboxUser: () => "users/alice",
+  usePendingFilesVersion: () => 0,
+}));
 vi.mock("@/hooks/useMemoQueries", () => ({
   useMemoByName: () => ({ data: state.memo }),
   useMemoRecord: () => undefined,

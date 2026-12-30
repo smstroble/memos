@@ -22,11 +22,19 @@ func (d *DeleteMemoWithPolicy) AllowsSpaceAdmin(spaceID *int32, state RowStatus,
 	return d.SpaceAdminSpaceID != nil && sameMemoSpace(d.SpaceAdminSpaceID, spaceID) && AllowsSpaceAdminManagement(state, visibility)
 }
 
+// DeletedMemoRef identifies a memo deleted by DeleteMemoWithPolicy (including
+// comments at any depth in the deleted subtree) or DeleteSpace.
+type DeletedMemoRef struct {
+	UID       string
+	CreatorID int32
+}
+
 // DeleteMemoWithPolicyResult contains authorization state captured by the
 // deletion transaction.
 type DeleteMemoWithPolicyResult struct {
 	ActorCanRead bool
 	Attachments  []*Attachment
+	DeletedMemos []DeletedMemoRef
 }
 
 // MemoDeleteActorCanRead applies the memo-local audience matrix after the

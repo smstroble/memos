@@ -60,6 +60,11 @@ function openOfflineDatabase(): Promise<IDBDatabase> {
         db.close();
         opening = undefined;
       };
+      // Mobile browsers (notably iOS Safari) can close idle IndexedDB connections without
+      // firing onversionchange; reset the cached promise so the next call reopens cleanly.
+      db.onclose = () => {
+        opening = undefined;
+      };
       resolve(db);
     };
     request.onerror = () => reject(request.error ?? new Error("Could not open the offline database"));
@@ -94,10 +99,21 @@ export async function withTransaction<T>(
   mode: IDBTransactionMode,
   run: (transaction: IDBTransaction, done: (value: T) => void) => void,
 ): Promise<T | undefined> {
-  const db = await openOfflineDatabase();
   const strict = mode === "readwrite" && [storeNames].flat().some((name) => STRICT_STORES.has(name));
+  const openTx = async (): Promise<IDBTransaction> => {
+    const db = await openOfflineDatabase();
+    try {
+      return db.transaction(storeNames, mode, strict ? { durability: "strict" } : undefined);
+    } catch (error) {
+      // WebKit/iOS Safari can silently close an idle IDBDatabase before db.onclose fires.
+      if ((error as { name?: unknown } | null)?.name !== "InvalidStateError") throw error;
+      opening = undefined;
+      const freshDb = await openOfflineDatabase();
+      return freshDb.transaction(storeNames, mode, strict ? { durability: "strict" } : undefined);
+    }
+  };
+  const transaction = await openTx();
   return new Promise<T | undefined>((resolve, reject) => {
-    const transaction = db.transaction(storeNames, mode, strict ? { durability: "strict" } : undefined);
     let result: T | undefined;
     transaction.oncomplete = () => resolve(result);
     transaction.onerror = () => reject(transaction.error ?? new Error("The offline database write failed"));

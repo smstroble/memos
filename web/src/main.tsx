@@ -47,10 +47,11 @@ const STARTUP_RETRY_MIN_MS = 2_000;
 const STARTUP_RETRY_MAX_MS = 60_000;
 
 function AppInitializer({ children }: { children: React.ReactNode }) {
-  const { isIdentityInitialized, isServerUnreachable, isFromSnapshot, initialize: initAuth, currentUser } = useAuth();
-  const { isProfileInitialized, initialize: initInstance, refreshProfile } = useInstance();
+  const { isIdentityInitialized, isServerUnreachable, isFromSnapshot, isRevalidating, initialize: initAuth, currentUser } = useAuth();
+  const { isProfileInitialized, initialize: initInstance, refreshProfile, persistSnapshot } = useInstance();
   const initStartedRef = useRef(false);
   const profileIdentity = useRef<string | undefined>(undefined);
+  const startupRetryAttemptRef = useRef(0);
 
   // Instance and identity start in parallel for better performance.
   const init = useCallback(async () => {
@@ -64,13 +65,20 @@ function AppInitializer({ children }: { children: React.ReactNode }) {
     void init();
   }, [init]);
 
+  // Reset the retry backoff only once startup has settled against a healthy server.
+  useEffect(() => {
+    if (!isServerUnreachable && !isFromSnapshot) {
+      startupRetryAttemptRef.current = 0;
+    }
+  }, [isServerUnreachable, isFromSnapshot]);
+
   // Startup got no answer: the retry screen is up, or the app runs from the copy kept at
-  // the last start. Either way, start again as soon as the server does answer, with no reload.
-  const waitingForServer = isServerUnreachable || isFromSnapshot;
+  // the last start. Wait until an active revalidation settles before arming retries so the
+  // 2s retry timer never cancels an in-flight slow-network cold-boot revalidation.
+  const waitingForServer = (isServerUnreachable || isFromSnapshot) && !isRevalidating;
   useEffect(() => {
     if (!waitingForServer) return;
     let stopped = false;
-    let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = onReachable(() => void init());
     // The server may be answering and startup still not have worked: it answered with an
@@ -78,13 +86,11 @@ function AppInitializer({ children }: { children: React.ReactNode }) {
     // So startup is also tried on a timer, a little later each time, which keeps a server
     // in trouble from being asked in a tight loop.
     const tryLater = () => {
-      timer = setTimeout(
-        async () => {
-          if (getReachability() === "online") await init();
-          if (!stopped) tryLater();
-        },
-        Math.min(STARTUP_RETRY_MIN_MS * 2 ** attempt++, STARTUP_RETRY_MAX_MS),
-      );
+      const delay = Math.min(STARTUP_RETRY_MIN_MS * 2 ** startupRetryAttemptRef.current++, STARTUP_RETRY_MAX_MS);
+      timer = setTimeout(async () => {
+        if (getReachability() === "online") await init();
+        if (!stopped) tryLater();
+      }, delay);
     };
     tryLater();
     return () => {
@@ -94,19 +100,22 @@ function AppInitializer({ children }: { children: React.ReactNode }) {
     };
   }, [waitingForServer, init]);
 
-  // The image cache exists only for a signed-in user with the reading copy on; the service
-  // worker fills it while it exists. Old views are dropped once per start. Nothing is decided
-  // before the identity is known: while it is still loading, "no user" is not "signed out".
-  const signedIn = Boolean(currentUser);
+  // The image cache exists only for a verified signed-in user with the reading copy on; the
+  // service worker fills it while it exists. Wait for server verification before mutating
+  // shared caches or trimming views so snapshot-first cold boot cannot contaminate another user.
+  const identity = currentUser?.name ?? "";
+  const verified = isIdentityInitialized && !isFromSnapshot;
   useEffect(() => {
-    if (!isIdentityInitialized) return;
-    void syncImageCache(signedIn);
-    if (signedIn) void trimViews();
-  }, [signedIn, isIdentityInitialized]);
+    if (!verified) return;
+    void syncImageCache(identity || undefined);
+    if (identity) {
+      void trimViews();
+      persistSnapshot();
+    }
+  }, [identity, verified, persistSnapshot]);
 
   // The profile names what a signed-in user may see (the admin, the AI features that are ready),
   // so signing in or out without a page load fetches it again.
-  const identity = currentUser?.name ?? "";
   useEffect(() => {
     if (!isIdentityInitialized || !isProfileInitialized) return;
     if (profileIdentity.current !== undefined && profileIdentity.current !== identity) void refreshProfile();
@@ -118,11 +127,12 @@ function AppInitializer({ children }: { children: React.ReactNode }) {
   // Related: https://github.com/usememos/memos/issues/5589
   useTokenRefreshOnFocus(refreshAccessToken, !!currentUser);
 
-  // Live refresh: listen for memo changes via SSE and invalidate caches.
-  useLiveMemoRefresh();
+  // Live refresh: listen for memo changes via SSE and invalidate caches once identity is verified.
+  useLiveMemoRefresh(verified);
 
-  // The outbox: memos written here that the server does not have yet are sent when it answers.
-  useOutboxRuntime(currentUser?.name);
+  // The outbox: local pending creates/mutations load immediately, while server drain and replica
+  // sync wait until the active session identity has been verified against the server.
+  useOutboxRuntime(currentUser?.name, verified);
 
   // Pictures that failed to load while the server was away load again once it is back.
   useImageRetryOnReconnect();

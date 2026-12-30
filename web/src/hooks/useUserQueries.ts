@@ -1,13 +1,12 @@
 import { create } from "@bufbuild/protobuf";
 import { FieldMaskSchema } from "@bufbuild/protobuf/wkt";
 import { type QueryClient, queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useSyncExternalStore } from "react";
+import { useMemo } from "react";
 import { userServiceClient } from "@/connect";
 import useCurrentUser from "@/hooks/useCurrentUser";
+import { canServePersonalReplica, useOutboxUser, useReplicaSnapshot, withLocalQueryData } from "@/hooks/useLocalQuery";
 import { useReachability } from "@/hooks/useReachability";
-import { canEvaluateCELFilter, computeLocalUserStats, isPersonalQueryFilter } from "@/lib/offline/local-query";
-import { getOutboxUser } from "@/lib/offline/outbox";
-import { getReplicaLastSyncedAt, getReplicaMemos, isReplicaReady, subscribeReplica } from "@/lib/offline/replica";
+import { canEvaluateCELFilter, computeLocalUserStats } from "@/lib/offline/local-query";
 import { buildUserSettingName, userNamePrefix } from "@/lib/resource-names";
 import { mergeTagCounts } from "@/lib/tag";
 import { State } from "@/types/proto/api/common_pb";
@@ -65,7 +64,8 @@ export function useUser(name: string, options?: { enabled?: boolean }) {
 }
 
 export function useUserStats(username?: string, options?: { enabled?: boolean; filter?: string }) {
-  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const replica = useReplicaSnapshot();
+  const outboxUser = useOutboxUser();
   const unreachable = useReachability() === "unreachable";
   const enabled = !!username && (options?.enabled ?? true);
   const query = useQuery({
@@ -81,25 +81,15 @@ export function useUserStats(username?: string, options?: { enabled?: boolean; f
   });
 
   const canServeLocal =
-    enabled && Boolean(username && username === getOutboxUser() && isReplicaReady(username) && canEvaluateCELFilter(options?.filter));
+    enabled &&
+    Boolean(username && username === outboxUser && replica.ready && replica.user === username && canEvaluateCELFilter(options?.filter));
   const useLocal = canServeLocal && (unreachable || query.data === undefined);
   const localStats = useMemo(
-    () => (useLocal && username ? computeLocalUserStats(username, replicaMemos, options?.filter, State.NORMAL) : undefined),
-    [useLocal, username, replicaMemos, options?.filter],
+    () => (useLocal && username ? computeLocalUserStats(username, replica.memos, options?.filter, State.NORMAL) : undefined),
+    [useLocal, username, replica.memos, options?.filter],
   );
 
-  if (localStats) {
-    return {
-      ...query,
-      data: localStats,
-      isLoading: false,
-      isPending: false,
-      isError: false,
-      error: null,
-      dataUpdatedAt: getReplicaLastSyncedAt() || query.dataUpdatedAt,
-    };
-  }
-  return query;
+  return localStats ? withLocalQueryData(query, localStats, replica.lastSyncedAt) : query;
 }
 
 /** The usage query of one user, for code that reads the limits outside React. It shares `useUserUsage`'s cache key. */
@@ -124,7 +114,8 @@ export function useUserUsage(username?: string, options?: { enabled?: boolean })
 }
 
 export function useAllUserStats(request: Partial<ListUserStatsQuery> = {}, options?: { enabled?: boolean }) {
-  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const replica = useReplicaSnapshot();
+  const user = useOutboxUser();
   const unreachable = useReachability() === "unreachable";
   const enabled = options?.enabled ?? true;
   const query = useQuery({
@@ -138,31 +129,15 @@ export function useAllUserStats(request: Partial<ListUserStatsQuery> = {}, optio
     enabled,
   });
 
-  const user = getOutboxUser();
-  const targetState = request.state ?? State.NORMAL;
-  const canServeLocal =
-    enabled &&
-    Boolean(
-      user && isReplicaReady(user) && isPersonalQueryFilter(request.filter, user, targetState) && canEvaluateCELFilter(request.filter),
-    );
-  const useLocal = canServeLocal && (unreachable || query.data === undefined);
+  const targetState = request.state || State.NORMAL;
+  const useLocal =
+    canServePersonalReplica(replica, user, request.filter, targetState, enabled) && (unreachable || query.data === undefined);
   const localStats = useMemo(
-    () => (useLocal && user ? [computeLocalUserStats(user, replicaMemos, request.filter, targetState)] : undefined),
-    [useLocal, user, replicaMemos, request.filter, targetState],
+    () => (useLocal && user ? [computeLocalUserStats(user, replica.memos, request.filter, targetState)] : undefined),
+    [useLocal, user, replica.memos, request.filter, targetState],
   );
 
-  if (localStats) {
-    return {
-      ...query,
-      data: localStats,
-      isLoading: false,
-      isPending: false,
-      isError: false,
-      error: null,
-      dataUpdatedAt: getReplicaLastSyncedAt() || query.dataUpdatedAt,
-    };
-  }
-  return query;
+  return localStats ? withLocalQueryData(query, localStats, replica.lastSyncedAt) : query;
 }
 
 export function useMemoViews(parent?: string) {
@@ -260,7 +235,7 @@ export function useDeleteNotification() {
 export function useTagCounts(forCurrentUser = false, options?: { filter?: string }) {
   const currentUser = useCurrentUser();
   const filter = options?.filter;
-  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const replica = useReplicaSnapshot();
   const unreachable = useReachability() === "unreachable";
   const enabled = !forCurrentUser || !!currentUser?.name;
 
@@ -294,24 +269,15 @@ export function useTagCounts(forCurrentUser = false, options?: { filter?: string
   });
 
   const user = currentUser?.name;
-  const canServeLocal = enabled && forCurrentUser && Boolean(user && isReplicaReady(user) && canEvaluateCELFilter(filter));
+  const canServeLocal =
+    enabled && forCurrentUser && Boolean(user && replica.ready && replica.user === user && canEvaluateCELFilter(filter));
   const useLocal = canServeLocal && (unreachable || query.data === undefined);
   const localTags = useMemo(
-    () => (useLocal && user ? mergeTagCounts(computeLocalUserStats(user, replicaMemos, filter, State.NORMAL).tagCounts) : undefined),
-    [useLocal, user, replicaMemos, filter],
+    () => (useLocal && user ? mergeTagCounts(computeLocalUserStats(user, replica.memos, filter, State.NORMAL).tagCounts) : undefined),
+    [useLocal, user, replica.memos, filter],
   );
 
-  if (localTags) {
-    return {
-      ...query,
-      data: localTags,
-      isLoading: false,
-      isPending: false,
-      isError: false,
-      error: null,
-    };
-  }
-  return query;
+  return localTags ? withLocalQueryData(query, localTags, replica.lastSyncedAt) : query;
 }
 
 export function useUpdateUser() {

@@ -19,7 +19,7 @@ import { useMemoBlur } from "@/contexts/MemoBlurContext";
 import { useResolvedUser } from "@/contexts/MentionResolutionContext";
 import { useCanManageMemo } from "@/hooks/useCanManageMemo";
 import useCurrentUser from "@/hooks/useCurrentUser";
-import { usePendingMemo } from "@/hooks/useOutbox";
+import { usePendingMemo, usePendingMutation } from "@/hooks/useOutbox";
 import { getMemoLabel } from "@/lib/memo-label";
 import { cn } from "@/lib/utils";
 import { State } from "@/types/proto/api/common_pb";
@@ -59,6 +59,7 @@ const MemoView = forwardRef<MemoViewHandle, MemoViewProps>((props, ref) => {
   const isArchived = memoData.state === State.ARCHIVED;
   // The outbox offers a local edit by its own action while the memo is waiting.
   const pending = usePendingMemo(memoData.name);
+  const pendingMutation = usePendingMutation(memoData.name);
   const readonly = !useCanManageMemo(pending ? undefined : memoData, currentUser);
   const canOpenEditor = !isArchived && (!readonly || Boolean(pending));
   const editorOpen = editorState !== "reading" && canOpenEditor;
@@ -203,6 +204,8 @@ const MemoView = forwardRef<MemoViewHandle, MemoViewProps>((props, ref) => {
     ],
   );
 
+  const pendingNotice = pending ?? pendingMutation;
+
   const article = (
     <article
       data-slot="memo-card"
@@ -228,7 +231,7 @@ const MemoView = forwardRef<MemoViewHandle, MemoViewProps>((props, ref) => {
         showSpace={showSpace}
       />
 
-      {pending && !isEditing && <SyncFailureNotice item={pending} />}
+      {pendingNotice && !isEditing ? <SyncFailureNotice item={pendingNotice} /> : null}
 
       <MemoBody compact={compact} showCreator={showCreator} editorOpen={editorOpen} />
 

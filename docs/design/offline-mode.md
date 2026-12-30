@@ -21,12 +21,12 @@ This design makes the web app usable without the server in two parts that share 
 - **Capture queue.** A new memo or comment is written to a durable outbox in the browser before any network call, appears in the
   timeline at once, and is sent when the server answers. The outbox drains in the order things were written.
 
-The server stays the only source of truth. There is no sync protocol, no schema change and no API change: the design uses the
-client-supplied `memo_id` and `attachment_id` the API already accepts to make a retried create safe. Editing, deleting and
-searching offline need a full local replica with server support. They are not part of this design; where offline mode is meant
-to end, and the steps that lead there, are under [Target and next steps](#target-and-next-steps).
+The server stays the only source of truth. In the initial design below there was no sync protocol, no schema change and no API
+change: the design used the client-supplied `memo_id` and `attachment_id` the API already accepts to make a retried create safe.
+Subsequent extensions adding instant snapshot cold boot, a personal local replica with incremental delta sync, offline CRUD
+mutations, and non-image attachment caching are recorded under [Amendments](#amendments).
 
-The choices that shaped this design are listed with their dates under [Decisions](#decisions).
+The choices that shaped the original design are listed with their dates under [Decisions](#decisions).
 
 ## Goals
 
@@ -37,16 +37,16 @@ The choices that shaped this design are listed with their dates under [Decisions
 - A memo the server will never accept does not block the ones behind it, and the user can see why and fix or discard it.
 - Local data is removed on sign-out and is never shown to another account in the same browser.
 - An instance served over plain HTTP keeps working as it does today.
-- No change to the database schema, the API, the MCP server or the memo archive format.
+- No change to the database schema, the API, the MCP server or the memo archive format (amended for personal replica and idempotency in [Amendments](#amendments)).
 
 ## Non-goals
 
-- Editing, deleting, pinning or archiving existing memos offline, and reacting offline.
-- Filtering or searching memos that were not loaded before.
-- A local replica, a change feed, deletion records or conflict resolution. See [Target and next steps](#target-and-next-steps).
+- Editing, deleting, pinning or archiving existing memos offline (later added for personal memos; see [Amendments](#amendments)), and reacting offline.
+- Filtering or searching memos that were not loaded before (later added for personal memos via local replica; see [Amendments](#amendments)).
+- A local replica, a change feed, deletion records or conflict resolution in the initial release (later added with LWW; see [Amendments](#amendments)).
 - CRDTs or live co-editing.
 - Sending queued writes while the app is closed.
-- Keeping audio, video or document originals for offline use.
+- Keeping audio, video or document originals for offline use (audio/PDF/documents up to 25 MiB later added; video stays online-only; see [Amendments](#amendments)).
 - Encrypting the local copy. A key stored beside the data it protects adds little.
 - Hosting under a sub-path. The frontend is origin-absolute today and stays so.
 
@@ -838,3 +838,25 @@ All made on 2026-11-29.
 | Where offline mode ends | Everything of the user's own works offline, the server stays the source of truth, and the user settles a conflict. See [Target and next steps](#target-and-next-steps) | A sync engine in the manner of Linear; stopping at this design |
 
 Still to be measured at implementation time: which files the precache holds, and how many view records the reading copy keeps.
+
+## Amendments
+
+### 2026-12-29 (Unreleased) — Instant mobile boot, personal replica, and offline CRUD
+
+Implemented on top of the foundation above.
+
+**Why silent Last-Write-Wins (LWW) supersedes revision-based conflict prompts:** Personal memos are almost exclusively single-author across one person's phone and desktop, where modal conflict prompts on reconnect interrupt quick capture and leave edits stuck in the queue. Stamping queued offline edits and deletes with `client_write_time` (clamped against future-timestamp skew, while omitting `client_write_time` on live online writes) lets the server keep the newest write deterministically and re-emit an `UPSERT` when a newer server edit beats a stale offline delete, converging all devices without user-facing conflict dialogs.
+
+1. **Instant local-first cold boot**: `web/index.html` renders a CSS-only skeleton (`#boot-shell`), `preloadSnapshots()` opens IndexedDB before React mounts, and `AuthContext`/`InstanceContext` hydrate immediately from kept snapshots in read-only mode when a session token is present while revalidating in the background (`withStartupTimeout` + `isRevalidating`). Server-mutating outbox drains, replica sync, SSE, and view writes stay gated until `GetCurrentUser` verifies the active session identity.
+2. **Backend idempotency, LWW, and delta sync**:
+   - Database tables `idempotency_record` and `memo_change_log` across SQLite, PostgreSQL, and MySQL/MariaDB.
+   - `Idempotency-Key` header support with per-key striped locking and minimal outcome metadata (`MemoName` re-checked through live `GetMemo` authorization on replay).
+   - `client_write_time` on `UpdateMemoRequest` and `DeleteMemoRequest` for Last-Write-Wins (LWW) conflict resolution (clamped against future-timestamp write-lock skew; omitted on online interactive edits; LWW-skipped deletes emit an `UPSERT` so clients reconcile cleanly).
+   - `MemoService.ListMemoChanges` cursor-based incremental delta sync with live Space access filtering, atomic comment-subtree / Space deletion / Space-member-removal tombstones, Space re-join `UPSERT` restoration, retention pruning, and `reset_required` re-bootstrap signaling.
+   - Idempotent `UploadAttachment` when a client-supplied `attachment_id` already exists for the caller.
+3. **Full personal local replica & client CEL engine**:
+   - `web/src/lib/offline/replica.ts` replicates the signed-in user's active + archived memos and comments in IndexedDB (`memos-offline` v4) with atomic single-transaction delta updates, clearing-generation and readiness-barrier guards tied to `reading-copy.ts`.
+   - `web/src/lib/offline/local-query.ts` parses, validates, and evaluates Memos CEL filters with a bounded step budget (falling back to server RE2 for `.matches()`), multi-clause `orderBy`, and `computeLocalUserStats` locally for offline search, tags, calendar, archived views, and saved views.
+4. **Coalescing mutation outbox & non-image attachment caching**:
+   - `web/src/lib/offline/mutation-outbox.ts` durably queues and coalesces offline edits, pins, archives, and deletes for existing personal memos with `Idempotency-Key` + `client_write_time`, surfacing failed mutations in `SyncStatus`, `MemoHeader`, and `SyncFailureNotice`.
+   - `web/src/sw/sw.ts` caches non-image attachments up to 25 MiB (`memos-attachments`) with `Blob.slice` HTTP Range 206 playback (skipping `<video>`, redirects, active MIME types, and oversized ranges), per-session media cache epoch nonces, conditional `If-None-Match` revalidation with cooldown, non-blocking cache-miss streaming, and Background Sync (`memos-outbox-sync`) tab wakeup.

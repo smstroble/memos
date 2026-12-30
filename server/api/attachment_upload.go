@@ -58,21 +58,35 @@ func (s *APIService) UploadAttachment(ctx context.Context, request *apipb.Upload
 	var upload *attachmentUpload
 	switch u := request.Upload.(type) {
 	case *apipb.UploadAttachmentRequest_Spec:
-		if u.Spec.GetAttachmentId() != "" && u.Spec.GetReplaceAttachment() == "" {
-			if existing, getErr := s.Store.GetAttachment(ctx, &store.FindAttachment{UID: &u.Spec.AttachmentId, CreatorID: &user.ID}); getErr == nil && existing != nil {
-				attMsg, convErr := s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + existing.UID})
-				if convErr == nil {
-					return &apipb.UploadAttachmentResponse{
-						UploadId:      "existing-" + existing.UID,
-						CommittedSize: u.Spec.TotalSize,
-						Attachment:    attMsg,
-						MaxChunkSize:  uploadChunkSize,
-					}, nil
-				}
-			}
-		}
 		if err := s.throttleAndCharge(ratelimit.ScopeUploadUser, userKey(user.ID), 1); err != nil {
 			return nil, err
+		}
+		if u.Spec.GetAttachmentId() != "" && u.Spec.GetReplaceAttachment() == "" {
+			if err := validateUploadSpecBounds(u.Spec); err != nil {
+				return nil, err
+			}
+			uid, uidErr := ValidateAndGenerateUID(u.Spec.AttachmentId)
+			if uidErr != nil {
+				return nil, uidErr
+			}
+			existing, getErr := s.Store.GetAttachment(ctx, &store.FindAttachment{UID: &uid, CreatorID: &user.ID})
+			if getErr != nil {
+				return nil, status.Errorf(codes.Internal, "failed to check existing attachment")
+			}
+			if existing != nil {
+				attMsg, convErr := s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + existing.UID})
+				if convErr != nil {
+					return nil, convErr
+				}
+				// Sentinel upload ID for an already-finalized upload; no session
+				// is registered because Attachment is already present in the response.
+				return &apipb.UploadAttachmentResponse{
+					UploadId:      "existing-" + existing.UID,
+					CommittedSize: existing.Size,
+					Attachment:    attMsg,
+					MaxChunkSize:  uploadChunkSize,
+				}, nil
+			}
 		}
 		id, upload, err = s.startAttachmentUpload(ctx, request, u.Spec, user.ID)
 		if err != nil {
@@ -124,6 +138,13 @@ func (s *APIService) UploadAttachment(ctx context.Context, request *apipb.Upload
 	}, nil
 }
 
+func validateUploadSpecBounds(spec *apipb.UploadAttachmentSpec) error {
+	if proto.Size(spec) > attachmentUploadMetadataLimit || spec.TotalSize < 0 {
+		return status.Errorf(codes.InvalidArgument, "invalid attachment metadata or total_size")
+	}
+	return nil
+}
+
 // startAttachmentUpload validates the spec and registers a new upload. Every
 // check that can fail on the accompanying data runs first, so a rejected call
 // never leaves an orphaned upload behind.
@@ -134,8 +155,8 @@ func (s *APIService) startAttachmentUpload(ctx context.Context, request *apipb.U
 	if len(spec.Attachment.Content) != 0 {
 		return "", nil, status.Errorf(codes.InvalidArgument, "spec.attachment.content must be empty; send file bytes in data")
 	}
-	if proto.Size(spec) > attachmentUploadMetadataLimit || spec.TotalSize < 0 {
-		return "", nil, status.Errorf(codes.InvalidArgument, "invalid attachment metadata or total_size")
+	if err := validateUploadSpecBounds(spec); err != nil {
+		return "", nil, err
 	}
 	if request.WriteOffset != 0 {
 		return "", nil, status.Errorf(codes.OutOfRange, "write_offset must be 0 for a new upload")

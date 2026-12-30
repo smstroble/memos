@@ -128,6 +128,37 @@ export const isTransportFailure = (error: unknown): boolean =>
     (candidate) => candidate instanceof TransportError || (candidate instanceof ConnectError && candidate.code === Code.Unavailable),
   );
 
+const SERVER_CLOCK_OFFSET_KEY = "memos-server-clock-offset";
+
+function readStoredServerClockOffset(): number {
+  try {
+    const raw = Number(localStorage.getItem(SERVER_CLOCK_OFFSET_KEY));
+    return Number.isFinite(raw) ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Estimated (serverNow - clientNow) in ms from HTTP Date headers on server responses.
+// Persisted across reloads so offline cold-boot LWW writes stay aligned on lagged clocks.
+let serverClockOffsetMs = readStoredServerClockOffset();
+
+function observeServerClock(response: Response) {
+  const dateHeader = response.headers?.get?.("date");
+  if (!dateHeader) return;
+  const serverMs = Date.parse(dateHeader);
+  if (Number.isFinite(serverMs)) {
+    serverClockOffsetMs = serverMs - Date.now();
+    try {
+      localStorage.setItem(SERVER_CLOCK_OFFSET_KEY, String(serverClockOffsetMs));
+    } catch {
+      // Ignore storage write errors.
+    }
+  }
+}
+
+export const estimateServerNowMs = (): number => Date.now() + serverClockOffsetMs;
+
 /**
  * fetch that reports each outcome. A request the caller aborted says nothing about the
  * server, so it changes nothing.
@@ -146,6 +177,7 @@ export const reachabilityFetch: typeof globalThis.fetch = async (input, init) =>
   if (await isGatewayAnswer(response)) {
     reportUnreachable();
   } else {
+    observeServerClock(response);
     reportReachable();
   }
   return response;
@@ -190,6 +222,7 @@ export function checkReachability(): Promise<boolean> {
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
       });
       if (GATEWAY_STATUSES.has(response.status)) return fail();
+      observeServerClock(response);
       reportReachable();
       return true;
     } catch {
@@ -205,11 +238,15 @@ export function checkReachability(): Promise<boolean> {
 export const STARTUP_TIMEOUT_MS = 5_000;
 
 /**
- * Runs a startup network request with a bounded timeout. A timeout is treated as a transport
+ * Runs a network request with a bounded timeout. A timeout is treated as a transport
  * failure (`TransportError`) and flips reachability to `unreachable`, unlike caller-initiated
  * aborts.
  */
-export async function withStartupTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number = STARTUP_TIMEOUT_MS): Promise<T> {
+export async function withTransportTimeout<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
   const controller = new AbortController();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -217,8 +254,7 @@ export async function withStartupTimeout<T>(work: (signal: AbortSignal) => Promi
     timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-      reportUnreachable();
-      reject(new TransportError(new Error("Startup request timed out")));
+      reject(new Error(timeoutMessage));
     }, timeoutMs);
   });
   try {
@@ -226,12 +262,16 @@ export async function withStartupTimeout<T>(work: (signal: AbortSignal) => Promi
   } catch (error) {
     if (timedOut) {
       reportUnreachable();
-      throw new TransportError(new Error("Startup request timed out"));
+      throw new TransportError(new Error(timeoutMessage));
     }
     throw error;
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function withStartupTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number = STARTUP_TIMEOUT_MS): Promise<T> {
+  return withTransportTimeout(work, timeoutMs, "Startup request timed out");
 }
 
 /**

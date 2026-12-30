@@ -20,9 +20,9 @@ import {
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import { useMutationOutboxAvailable, useOutboxUser } from "@/hooks/useOutbox";
 import { useReachability } from "@/hooks/useReachability";
-import { isMutationOutboxAvailable } from "@/lib/offline/mutation-outbox";
-import { getOutboxUser } from "@/lib/offline/outbox";
+import { canQueueOfflineMemoMutation } from "@/lib/offline/mutation-outbox";
 import { State } from "@/types/proto/api/common_pb";
 import { useTranslate } from "@/utils/i18n";
 import { createMemoNavigationState } from "../MemoView/navigation";
@@ -42,12 +42,13 @@ const MENU_ROW_CLASSES = menuClasses();
 const MemoActionMenu = (props: MemoActionMenuProps) => {
   const { memo, parentPage, readonly } = props;
   const t = useTranslate();
-  const currentUserName = getOutboxUser();
+  const currentUserName = useOutboxUser();
   // Personal memos can be edited, pinned, archived, restored, and deleted offline via the
   // durable mutation outbox. Actions stay disabled offline only for other members' memos or
   // browsers where IndexedDB is unavailable.
   const unreachable = useReachability() === "unreachable";
-  const canMutateOffline = Boolean(currentUserName && memo.creator === currentUserName && isMutationOutboxAvailable());
+  const mutationOutboxAvailable = useMutationOutboxAvailable();
+  const canMutateOffline = canQueueOfflineMemoMutation(currentUserName, memo, undefined, mutationOutboxAvailable);
   const actionsDisabled = unreachable && !canMutateOffline;
   const pausedNote = actionsDisabled ? (
     <>

@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -99,6 +101,11 @@ type APIService struct {
 	attachmentUploads   attachmentUploads
 	attachmentReplaces  attachmentReplaceLocks
 	memoImports         memoImports
+	idempotencyLocks    [256]sync.Mutex
+	memoWriteLocks      [256]sync.Mutex
+	changeLogLocks      [64]sync.Mutex
+	changeLogWrites     [64]atomic.Uint64
+	idempotencyWrites   atomic.Uint64
 }
 
 // NewAPIService creates an API v1 service with its shared dependencies.

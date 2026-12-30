@@ -28,7 +28,8 @@ type FindMemoChangeLog struct {
 	Limit     int
 }
 
-// IdempotencyRecord stores a completed mutating RPC response for safe retry replay.
+// IdempotencyRecord stores minimal serialized outcome metadata (e.g., memo name)
+// for a completed mutating RPC so retries replay safely after live authorization checks.
 type IdempotencyRecord struct {
 	UserID         int32
 	Method         string
@@ -49,9 +50,21 @@ func (s *Store) ListMemoChangeLogs(ctx context.Context, find *FindMemoChangeLog)
 	return s.driver.ListMemoChangeLogs(ctx, find)
 }
 
-// GetLatestMemoChangeSeq returns the highest memo_change_log sequence number for a creator, or 0 if none exist.
-func (s *Store) GetLatestMemoChangeSeq(ctx context.Context, creatorID int32) (int64, error) {
-	return s.driver.GetLatestMemoChangeSeq(ctx, creatorID)
+// GetMemoChangeSeqBounds returns the lowest and highest retained memo_change_log sequence numbers
+// for a creator, or (0, 0) when no change log entries exist.
+func (s *Store) GetMemoChangeSeqBounds(ctx context.Context, creatorID int32) (int64, int64, error) {
+	return s.driver.GetMemoChangeSeqBounds(ctx, creatorID)
+}
+
+// GetLatestMemoChangeTs returns the maximum changed_ts recorded in memo_change_log
+// for UPSERT entries of (creatorID, memoUID), or 0 when none exists.
+func (s *Store) GetLatestMemoChangeTs(ctx context.Context, creatorID int32, memoUID string) (int64, error) {
+	return s.driver.GetLatestMemoChangeTs(ctx, creatorID, memoUID)
+}
+
+// PruneMemoChangeLogs deletes older memo_change_log entries for a creator beyond the newest keepCount rows.
+func (s *Store) PruneMemoChangeLogs(ctx context.Context, creatorID int32, keepCount int) error {
+	return s.driver.PruneMemoChangeLogs(ctx, creatorID, keepCount)
 }
 
 // GetIdempotencyRecord returns the stored idempotency record for (userID, method, key), or nil when absent.

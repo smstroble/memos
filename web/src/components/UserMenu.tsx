@@ -25,7 +25,7 @@ import { useUpdateUserGeneralSetting } from "@/hooks/useUserQueries";
 import { locales } from "@/i18n";
 import { discardMutationOutboxForUser, getMutationOutboxRecords, loadMutationOutbox } from "@/lib/offline/mutation-outbox";
 import { discardOutboxForUser, getOutboxItems, loadOutbox } from "@/lib/offline/outbox";
-import { clearReplica } from "@/lib/offline/replica";
+import { CLEARING_KEY } from "@/lib/offline/reading-copy";
 import { cn } from "@/lib/utils";
 import { Routes } from "@/router";
 import { buildAuthRoute } from "@/utils/auth-redirect";
@@ -193,7 +193,6 @@ const UserMenu = ({ onClose }: { onClose: () => void }) => {
     if (currentUser) {
       await Promise.all([discardOutboxForUser(currentUser.name), discardMutationOutboxForUser(currentUser.name)]);
     }
-    await clearReplica();
     try {
       if (currentUser) await cacheService.discardOnSignOut(currentUser.name);
     } catch (error) {
@@ -201,7 +200,7 @@ const UserMenu = ({ onClose }: { onClose: () => void }) => {
     }
     await logout();
     try {
-      const keysToPreserve = ["memos-theme", "memos-locale", "memos-view-setting", "tag-view-as-tree"];
+      const keysToPreserve = ["memos-theme", "memos-locale", "memos-view-setting", "tag-view-as-tree", CLEARING_KEY];
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);

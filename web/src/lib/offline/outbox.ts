@@ -9,6 +9,7 @@ import { OUTBOX_FILES_STORE, OUTBOX_STORE, patchInStore, withStore, withTransact
 import { LOCAL_WRITE_STORES, prepareFile, removeUnusedFiles, requireFiles, type StoredFileBytes } from "./drafts";
 import { newResourceId } from "./ids";
 import { releaseAllPendingFiles, releasePendingFile, setPendingFile } from "./pending-files";
+import { registerBackgroundSync } from "./register-sw";
 
 /**
  * The outbox: memos written in the browser that the server does not have yet. A memo is
@@ -212,6 +213,17 @@ export async function readOutboxFile(id: string): Promise<Blob | undefined> {
  */
 async function showCurrentUserFiles() {
   const user = currentUser;
+  const needed = new Set<string>();
+  for (const record of records) {
+    if (record.user !== user) continue;
+    for (const file of record.files ?? []) needed.add(file.id);
+  }
+  for (const id of [...shownFiles]) {
+    if (!needed.has(id)) {
+      releasePendingFile(attachmentNameOf(id), !user);
+      shownFiles.delete(id);
+    }
+  }
   let shown = false;
   for (const record of records) {
     if (record.user !== user) continue;
@@ -399,14 +411,7 @@ export async function enqueueMemo(request: CreateMemoRequest, user: string, file
     throw error;
   }
   requestPersistentStorage();
-  if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
-    void navigator.serviceWorker.ready
-      .then((reg) => {
-        const syncManager = (reg as ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }).sync;
-        return syncManager?.register("memos-outbox-sync");
-      })
-      .catch(() => undefined);
-  }
+  registerBackgroundSync();
   return buildPendingMemo(record);
 }
 
@@ -457,18 +462,43 @@ function requestPersistentStorage() {
   }
 }
 
-/** The update-mask paths a queued memo can be edited through, and the field each one sets. */
-const FIELD_OF_PATH: Record<string, keyof Memo> = {
-  content: "content",
-  visibility: "visibility",
-  space: "space",
-  pinned: "pinned",
-  location: "location",
-  attachments: "attachments",
-  relations: "relations",
-  create_time: "createTime",
-  update_time: "updateTime",
-};
+/** Applies the fields named in `paths` from `source` onto `target` without dynamic property casts. */
+export function applyMemoMaskFields(target: Memo, source: Partial<Memo>, paths: readonly string[]): void {
+  for (const path of paths) {
+    switch (path) {
+      case "content":
+        target.content = source.content ?? "";
+        break;
+      case "visibility":
+        if (source.visibility !== undefined) target.visibility = source.visibility;
+        break;
+      case "space":
+        target.space = source.space ?? (typeof target.space === "string" ? "" : undefined);
+        break;
+      case "pinned":
+        if (source.pinned !== undefined) target.pinned = source.pinned;
+        break;
+      case "state":
+        if (source.state !== undefined) target.state = source.state;
+        break;
+      case "location":
+        target.location = source.location;
+        break;
+      case "attachments":
+        target.attachments = source.attachments ?? [];
+        break;
+      case "relations":
+        target.relations = source.relations ?? [];
+        break;
+      case "create_time":
+        target.createTime = source.createTime;
+        break;
+      case "update_time":
+        target.updateTime = source.updateTime;
+        break;
+    }
+  }
+}
 
 /**
  * Edits a memo that is still waiting here. Nothing is sent: the stored request is rewritten,
@@ -482,22 +512,16 @@ export async function updateQueuedMemo(
   paths: string[],
   files: QueuedFile[] = [],
 ): Promise<Memo | undefined> {
+  const owner = currentUser;
   const cached = getOutboxRecord(id);
-  if (!cached) return undefined;
+  if (!cached || !owner || cached.user !== owner) return undefined;
   const added = await storeFiles(files);
 
   /** The record after the edit, and the files the edit drops. Worked out from the record as stored. */
   const edit = (stored: OutboxRecord) => {
     const request = decodeOutboxRequest(stored);
     const memo: Memo = { ...(request.memo ?? create(MemoSchema)) };
-    const fields = memo as unknown as Record<string, unknown>;
-    for (const path of paths) {
-      const field = FIELD_OF_PATH[path];
-      if (!field) continue;
-      const value = (update as Record<string, unknown>)[field];
-      // A cleared text field is the empty string in a message, never undefined.
-      fields[field] = value === undefined && typeof fields[field] === "string" ? "" : value;
-    }
+    applyMemoMaskFields(memo, update, paths);
     const listed = new Set(memo.attachments.map((attachment) => attachment.name));
     const kept = (stored.files ?? []).filter((file) => listed.has(attachmentNameOf(file.id)));
     const dropped = (stored.files ?? []).filter((file) => !listed.has(attachmentNameOf(file.id)));
@@ -525,9 +549,10 @@ export async function updateQueuedMemo(
       const store = transaction.objectStore(OUTBOX_STORE);
       const read = store.get(id);
       read.onsuccess = () => {
-        // Sent or discarded elsewhere meanwhile: there is nothing to edit, and it is not made again.
-        if (read.result === undefined || (read.result as OutboxRecord).discardedAt) return;
-        const edited = edit(read.result as OutboxRecord);
+        // Sent or discarded elsewhere meanwhile, or owned by another user: do not edit.
+        const stored = read.result as OutboxRecord | undefined;
+        if (!stored || stored.discardedAt || stored.user !== owner) return;
+        const edited = edit(stored);
         requireFiles(
           transaction,
           added.map((file) => file.id),
@@ -613,7 +638,11 @@ export async function countOutboxAttempt(id: string, error: OutboxError, sent?: 
 
 /** Puts a rejected record back in the queue, at its original place. */
 export async function retryOutboxRecord(id: string) {
-  await patchRecord(id, (stored) => ({ ...stored, state: "queued", attempts: 0, lastError: undefined }));
+  const owner = currentUser;
+  if (!owner) return;
+  await patchRecord(id, (stored) =>
+    stored.user === owner ? { ...stored, state: "queued", attempts: 0, lastError: undefined } : undefined,
+  );
 }
 
 /**
@@ -683,16 +712,33 @@ export async function renewOutboxRecordId(id: string): Promise<void> {
  * sent, because the memo they comment on will not exist.
  */
 export async function discardOutboxRecord(id: string) {
-  for (const child of records.filter((existing) => existing.parent === memoNameOf(id))) {
+  const owner = currentUser;
+  const target = getOutboxRecord(id);
+  if (!owner || (target && target.user !== owner)) return;
+  for (const child of records.filter((existing) => existing.user === owner && existing.parent === memoNameOf(id))) {
     await discardOutboxRecord(child.id);
   }
-  await removeOutboxRecord(id, undefined, true);
+  await removeOutboxRecord(id, undefined, true, owner);
 }
+
+export const OUTBOX_RETRY_KEY_PREFIX = "memos-outbox-retry-after:";
+export const outboxRetryStorageKey = (user: string) => `${OUTBOX_RETRY_KEY_PREFIX}${user}`;
 
 /** Discards every unsent memo of one user. Used when that user signs out. */
 export async function discardOutboxForUser(user: string) {
-  for (const record of records.filter((existing) => existing.user === user)) {
-    await removeOutboxRecord(record.id);
+  try {
+    localStorage.removeItem(outboxRetryStorageKey(user));
+  } catch {
+    // Ignore storage removal errors.
+  }
+  let all: OutboxRecord[];
+  try {
+    all = await readAll();
+  } catch {
+    all = records;
+  }
+  for (const record of all.filter((existing) => existing.user === user)) {
+    await removeOutboxRecord(record.id, undefined, false, user);
   }
 }
 
@@ -716,7 +762,7 @@ async function purgeOtherUsers() {
  * An explicit discard keeps a marker if a create might already have reached the server.
  * Resolves with whether the record was removed.
  */
-export async function removeOutboxRecord(id: string, sent?: Uint8Array, discard = false): Promise<boolean> {
+export async function removeOutboxRecord(id: string, sent?: Uint8Array, discard = false, expectedUser?: string): Promise<boolean> {
   const record = getOutboxRecord(id);
   // The record and its bytes go in one transaction, so a failure leaves the memo stored and
   // queued here as well, and never half removed.
@@ -725,6 +771,10 @@ export async function removeOutboxRecord(id: string, sent?: Uint8Array, discard 
     const read = store.get(id);
     read.onsuccess = () => {
       const stored = read.result as OutboxRecord | undefined;
+      if (stored && expectedUser && stored.user !== expectedUser) {
+        done(stored);
+        return;
+      }
       if (stored && sent && (stored.discardedAt || !isRevision(stored, sent))) {
         done(stored);
         return;

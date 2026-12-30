@@ -1,5 +1,6 @@
-import { DRAFTS_STORE, OUTBOX_FILES_STORE, OUTBOX_STORE, withStore, withTransaction } from "./db";
+import { DRAFTS_STORE, MUTATION_OUTBOX_STORE, OUTBOX_FILES_STORE, OUTBOX_STORE, withStore, withTransaction } from "./db";
 import { newResourceId } from "./ids";
+import type { MutationOutboxRecord } from "./mutation-outbox";
 import type { OutboxRecord } from "./outbox";
 
 /** Drafts and queued memos point to the same immutable bytes, even across a reload. */
@@ -53,14 +54,22 @@ export function requireFiles(transaction: IDBTransaction, ids: Iterable<string>)
   }
 }
 
-export const LOCAL_WRITE_STORES = [DRAFTS_STORE, OUTBOX_FILES_STORE, OUTBOX_STORE];
+export const LOCAL_WRITE_STORES = [DRAFTS_STORE, OUTBOX_FILES_STORE, OUTBOX_STORE, MUTATION_OUTBOX_STORE];
 
-/** Check both owners in the deleting transaction. A different tab may have just queued the draft. */
+/** Check all owners (drafts, create outbox, and mutation outbox) in the deleting transaction. */
 export function removeUnusedFiles(transaction: IDBTransaction, ids: string[], olderThan?: number) {
   if (!ids.length) return;
   const queued = transaction.objectStore(OUTBOX_STORE).getAll();
-  queued.onsuccess = () => {
-    const kept = new Set((queued.result as OutboxRecord[]).flatMap((record) => record.files?.map((file) => file.id) ?? []));
+  const mutations = transaction.objectStore(MUTATION_OUTBOX_STORE).getAll();
+  let queuedRecords: OutboxRecord[] | undefined;
+  let mutationRecords: MutationOutboxRecord[] | undefined;
+
+  const sweep = () => {
+    if (!queuedRecords || !mutationRecords) return;
+    const kept = new Set<string>([
+      ...queuedRecords.flatMap((record) => record.files?.map((file) => file.id) ?? []),
+      ...mutationRecords.flatMap((record) => record.files?.map((file) => file.id) ?? []),
+    ]);
     const drafts = transaction.objectStore(DRAFTS_STORE).index("fileIds");
     const files = transaction.objectStore(OUTBOX_FILES_STORE);
     for (const id of ids) {
@@ -78,6 +87,15 @@ export function removeUnusedFiles(transaction: IDBTransaction, ids: string[], ol
         };
       };
     }
+  };
+
+  queued.onsuccess = () => {
+    queuedRecords = queued.result as OutboxRecord[];
+    sweep();
+  };
+  mutations.onsuccess = () => {
+    mutationRecords = mutations.result as MutationOutboxRecord[];
+    sweep();
   };
 }
 

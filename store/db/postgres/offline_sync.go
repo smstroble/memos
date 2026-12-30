@@ -55,20 +55,62 @@ func (d *DB) ListMemoChangeLogs(ctx context.Context, find *store.FindMemoChangeL
 	return list, nil
 }
 
-func (d *DB) GetLatestMemoChangeSeq(ctx context.Context, creatorID int32) (int64, error) {
-	var seq sql.NullInt64
+func (d *DB) GetMemoChangeSeqBounds(ctx context.Context, creatorID int32) (int64, int64, error) {
+	var minSeq, maxSeq sql.NullInt64
 	err := d.db.QueryRowContext(
 		ctx,
-		"SELECT MAX(seq) FROM memo_change_log WHERE creator_id = $1",
+		"SELECT MIN(seq), MAX(seq) FROM memo_change_log WHERE creator_id = $1",
 		creatorID,
-	).Scan(&seq)
+	).Scan(&minSeq, &maxSeq)
 	if err != nil {
-		return 0, errors.Wrap(err, "failed to get latest memo change seq")
+		return 0, 0, errors.Wrap(err, "failed to get memo change seq bounds")
 	}
-	if !seq.Valid {
+	if !minSeq.Valid || !maxSeq.Valid {
+		return 0, 0, nil
+	}
+	return minSeq.Int64, maxSeq.Int64, nil
+}
+
+func (d *DB) GetLatestMemoChangeTs(ctx context.Context, creatorID int32, memoUID string) (int64, error) {
+	var maxTs sql.NullInt64
+	err := d.db.QueryRowContext(
+		ctx,
+		"SELECT MAX(changed_ts) FROM memo_change_log WHERE creator_id = $1 AND memo_uid = $2 AND action = $3",
+		creatorID, memoUID, string(store.MemoChangeActionUpsert),
+	).Scan(&maxTs)
+	if err != nil {
+		return 0, errors.Wrap(err, "failed to get latest memo change ts")
+	}
+	if !maxTs.Valid {
 		return 0, nil
 	}
-	return seq.Int64, nil
+	return maxTs.Int64, nil
+}
+
+func (d *DB) PruneMemoChangeLogs(ctx context.Context, creatorID int32, keepCount int) error {
+	if keepCount <= 0 {
+		return nil
+	}
+	var cutoff sql.NullInt64
+	err := d.db.QueryRowContext(
+		ctx,
+		"SELECT seq FROM memo_change_log WHERE creator_id = $1 ORDER BY seq DESC LIMIT 1 OFFSET $2",
+		creatorID, keepCount-1,
+	).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) || !cutoff.Valid {
+		return nil
+	}
+	if err != nil {
+		return errors.Wrap(err, "failed to compute memo change log prune cutoff")
+	}
+	if _, err := d.db.ExecContext(
+		ctx,
+		"DELETE FROM memo_change_log WHERE creator_id = $1 AND seq < $2",
+		creatorID, cutoff.Int64,
+	); err != nil {
+		return errors.Wrap(err, "failed to prune memo change logs")
+	}
+	return nil
 }
 
 func (d *DB) GetIdempotencyRecord(ctx context.Context, userID int32, method, key string) (*store.IdempotencyRecord, error) {

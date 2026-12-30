@@ -943,6 +943,37 @@ describe("outbox drain", () => {
     });
   });
 
+  it("ignores drain requests while stopped and ignores aborted failures after teardown", async () => {
+    stop();
+    await queue("queued before verified boot");
+    requestOutboxDrain();
+    await vi.runAllTimersAsync();
+    await drainOutbox();
+    expect(clients.createMemo).not.toHaveBeenCalled();
+    expect(getOutboxItems()).toHaveLength(1);
+
+    let rejectCreate!: (error: Error) => void;
+    clients.createMemo.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectCreate = reject;
+        }),
+    );
+    stop = startOutboxDrain({ onSent, upload });
+    const drainingPromise = drainOutbox();
+    await vi.waitFor(() => expect(clients.createMemo).toHaveBeenCalledTimes(1));
+
+    // Teardown occurs while createMemo is in flight; aborting must not count as a failure.
+    stop();
+    rejectCreate(new ConnectError("Account changed", Code.Aborted));
+    await drainingPromise;
+
+    const [item] = getOutboxItems();
+    expect(item?.record.attempts).toBe(0);
+    expect(item?.record.lastError).toBeUndefined();
+    expect(item?.record.state).toBe("queued");
+  });
+
   describe("classifyFailure", () => {
     it("reads each kind of reply", () => {
       expect(classifyFailure(noAnswer()).kind).toBe("unreachable");

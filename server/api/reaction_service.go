@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -101,6 +102,7 @@ func (s *APIService) UpsertMemoReaction(ctx context.Context, request *apipb.Upse
 		return nil, status.Errorf(codes.Internal, "failed to convert reaction")
 	}
 
+	s.recordMemoChangeAt(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionUpsert, min(memo.UpdatedTs, time.Now().Unix()))
 	s.SSEHub.publishMemoChanged()
 
 	return reactionMessage, nil
@@ -151,6 +153,7 @@ func (s *APIService) DeleteMemoReaction(ctx context.Context, request *apipb.Dele
 		return nil, mapReactionMutationError(err, "failed to delete reaction")
 	}
 
+	s.recordMemoChangeAt(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionUpsert, min(memo.UpdatedTs, time.Now().Unix()))
 	s.SSEHub.publishMemoChanged()
 
 	return &emptypb.Empty{}, nil

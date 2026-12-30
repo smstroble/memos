@@ -1,11 +1,11 @@
 import { buttonClasses } from "@usememos/ui";
 import { DownloadIcon, ExternalLinkIcon, FileIcon, type LucideIcon, PlayIcon } from "lucide-react";
 import type { KeyboardEvent, PropsWithChildren } from "react";
-import { Suspense, useState, useSyncExternalStore } from "react";
+import { Suspense, useState } from "react";
 import { DRAWING_PAPER, DrawingViewer, isDrawingFilename } from "@/components/DrawingSheet";
 import MotionPhotoPreview from "@/components/MotionPhotoPreview";
 import VideoPoster from "@/components/VideoPoster";
-import { getPendingFilesVersion, subscribePendingFiles } from "@/lib/offline/pending-files";
+import { usePendingFilesVersion } from "@/hooks/useOutbox";
 import { cn } from "@/lib/utils";
 import type { Attachment } from "@/types/proto/api/attachment_service_pb";
 import type { Memo } from "@/types/proto/api/memo_service_pb";
@@ -263,7 +263,9 @@ interface AttachmentGalleryProps {
 
 /** The memo's images, motion photos and videos as the bare gallery, flush with the content. */
 export const AttachmentGallery = ({ visual, onImagePreview, drawings }: AttachmentGalleryProps) => {
-  const pendingFilesVersion = useSyncExternalStore(subscribePendingFiles, getPendingFilesVersion, getPendingFilesVersion);
+  const pendingFilesVersion = usePendingFilesVersion();
+  // Keep `pendingFilesVersion` data-dependent so React Compiler does not memoize away
+  // URL rebuilds when pending object URLs are released after an outbox memo settles.
   const visualItems = pendingFilesVersion >= 0 ? buildAttachmentVisualItems(visual) : [];
   const layout = resolveVisualGalleryLayout(visualItems);
   const [openDrawing, setOpenDrawing] = useState<VisualItem>();
@@ -339,8 +341,9 @@ const isServedHere = (url: string) => {
  */
 const DocumentRow = ({ attachment }: { attachment: Attachment }) => {
   const t = useTranslate();
+  const pendingFilesVersion = usePendingFilesVersion();
   const { fileTypeLabel, fileSizeLabel } = getAttachmentMetadata(attachment);
-  const url = getAttachmentUrl(attachment);
+  const url = pendingFilesVersion >= 0 ? getAttachmentUrl(attachment) : "";
   const body = ({ hint, yields }: { hint?: LucideIcon; yields?: boolean }) => (
     <>
       <MetadataRowIconSlot icon={FileIcon} hint={hint} />
@@ -398,19 +401,22 @@ const DocumentRow = ({ attachment }: { attachment: Attachment }) => {
 };
 
 /** Audio and file attachments as metadata rows, for a host that owns the row list. */
-export const AttachmentRows = ({ audio, docs }: { audio: Attachment[]; docs: Attachment[] }) => (
-  <>
-    {audio.map((attachment) => (
-      <AudioAttachmentItem
-        key={attachment.name}
-        filename={attachment.filename}
-        sourceUrl={getAttachmentUrl(attachment)}
-        mimeType={attachment.type}
-        size={Number(attachment.size)}
-      />
-    ))}
-    {docs.map((attachment) => (
-      <DocumentRow key={attachment.name} attachment={attachment} />
-    ))}
-  </>
-);
+export const AttachmentRows = ({ audio, docs }: { audio: Attachment[]; docs: Attachment[] }) => {
+  const pendingFilesVersion = usePendingFilesVersion();
+  return (
+    <>
+      {audio.map((attachment) => (
+        <AudioAttachmentItem
+          key={attachment.name}
+          filename={attachment.filename}
+          sourceUrl={pendingFilesVersion >= 0 ? getAttachmentUrl(attachment) : ""}
+          mimeType={attachment.type}
+          size={Number(attachment.size)}
+        />
+      ))}
+      {docs.map((attachment) => (
+        <DocumentRow key={attachment.name} attachment={attachment} />
+      ))}
+    </>
+  );
+};

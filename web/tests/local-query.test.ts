@@ -127,4 +127,83 @@ describe("local-query CEL engine", () => {
     expect(stats.memoTypeStats?.undoCount).toBe(1);
     expect(stats.memoTypeStats?.linkCount).toBe(1);
   });
+
+  it("supports duration, sets, size method, UTC timestamp accessors, raw strings, case-insensitive content startsWith/endsWith, and reversed tag equality", () => {
+    const memo = makeMemo("memos/1", "Release v2.4 ready #work #release", {
+      tags: ["work", "release"],
+      createTime: timestampFromDate(new Date("2026-06-15T14:30:45Z")),
+    });
+
+    expect(matchesCELFilter(memo, '"work" == tag')).toBe(true);
+    expect(matchesCELFilter(memo, '"missing" != tag')).toBe(true);
+    expect(matchesCELFilter(memo, "tags.size() == 2 && content.size() > 5")).toBe(true);
+    expect(matchesCELFilter(memo, 'content.startsWith(r"release v2.4")')).toBe(true);
+    expect(matchesCELFilter(memo, 'content.endsWith("#RELEASE")')).toBe(true);
+    expect(matchesCELFilter(memo, 'sets.contains(tags, ["work"])')).toBe(true);
+    expect(matchesCELFilter(memo, 'sets.intersects(tags, ["other", "release"])')).toBe(true);
+    expect(matchesCELFilter(memo, 'sets.equivalent(tags, ["release", "work"])')).toBe(true);
+    expect(matchesCELFilter(memo, 'create_time >= timestamp("2026-06-15T14:00:00Z") + duration("30m")')).toBe(true);
+    expect(
+      matchesCELFilter(
+        memo,
+        "create_time.getFullYear() == 2026 && create_time.getMonth() == 5 && create_time.getDate() == 15 && create_time.getHours() == 14 && create_time.getMinutes() == 30 && create_time.getSeconds() == 45",
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects unsupported identifiers/functions, defers .matches() to server RE2, and bounds deeply nested or oversized filters", () => {
+    expect(canEvaluateCELFilter('content.matches(r"v\\d+\\.\\d+")')).toBe(false);
+    expect(canEvaluateCELFilter("unknown_field == 1")).toBe(false);
+    expect(canEvaluateCELFilter('unknownFunc("x")')).toBe(false);
+    expect(canEvaluateCELFilter('content.unknownMethod("x")')).toBe(false);
+    expect(canEvaluateCELFilter(`${"(".repeat(80)}pinned${")".repeat(80)}`)).toBe(false);
+    expect(canEvaluateCELFilter(`content.contains("${"a".repeat(5000)}")`)).toBe(false);
+    expect(canEvaluateCELFilter('content.contains("a") && '.repeat(300) + "pinned")).toBe(false);
+  });
+
+  it("handles prototype-property tags safely and honors backend pinned/orderBy semantics", () => {
+    const m1 = makeMemo("memos/1", "Alpha", {
+      tags: ["constructor", "toString"],
+      pinned: true,
+      createTime: timestampFromDate(new Date("2026-01-01T00:00:00Z")),
+    });
+    const m2 = makeMemo("memos/2", "Beta", {
+      pinned: false,
+      createTime: timestampFromDate(new Date("2026-01-02T00:00:00Z")),
+    });
+    const m3 = makeMemo("memos/3", "Gamma", {
+      pinned: false,
+      createTime: timestampFromDate(new Date("2026-01-03T00:00:00Z")),
+    });
+
+    const stats = computeLocalUserStats("users/alice", [m1], undefined, State.NORMAL);
+    expect(stats.tagCounts.constructor).toBe(1);
+    expect(stats.tagCounts.toString).toBe(1);
+
+    // pinned desc keeps m1 first while create_time asc orders m2 before m3.
+    const sorted = queryLocalMemos([m3, m2, m1], { orderBy: "pinned desc, create_time asc" });
+    expect(sorted.map((m) => m.name)).toEqual(["memos/1", "memos/2", "memos/3"]);
+
+    // Single-clause `pinned` keeps pinned memos first and tie-breaks by create_time desc.
+    const pinnedOnly = queryLocalMemos([m2, m3, m1], { orderBy: "pinned asc" });
+    expect(pinnedOnly.map((m) => m.name)).toEqual(["memos/1", "memos/3", "memos/2"]);
+  });
+
+  it("enforces an evaluation step budget on nested comprehensions", () => {
+    const manyTags = Array.from({ length: 40 }, (_, i) => `t${i}`);
+    const memo = makeMemo("memos/heavy", "Heavy tags", { tags: manyTags });
+    // 40 * 40 * 40 = 64,000 iterations exceeds MAX_EVAL_STEPS and safely returns false.
+    const filter = 'tags.exists(a, tags.exists(b, tags.exists(c, a == "never" && b == "never" && c == "never")))';
+    expect(matchesCELFilter(memo, filter)).toBe(false);
+  });
+
+  it("matches backend semantics by rejecting untagged memos for tags.all(...)", () => {
+    const untagged = makeMemo("memos/untagged", "No tags", { tags: [] });
+    const taggedDone = makeMemo("memos/done", "Done #work-done", { tags: ["work-done"] });
+    const taggedMixed = makeMemo("memos/mixed", "Mixed #work-done #open", { tags: ["work-done", "open"] });
+    const filter = 'tags.all(t, t.endsWith("-done"))';
+    expect(matchesCELFilter(untagged, filter)).toBe(false);
+    expect(matchesCELFilter(taggedDone, filter)).toBe(true);
+    expect(matchesCELFilter(taggedMixed, filter)).toBe(false);
+  });
 });

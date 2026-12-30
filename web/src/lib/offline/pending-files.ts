@@ -41,24 +41,42 @@ export function setPendingFile(attachmentName: string, blob: Blob) {
   }
 }
 
+const pendingRevocations = new Map<string, ReturnType<typeof setTimeout>>();
+
+function revokeUrl(url: string) {
+  const timer = pendingRevocations.get(url);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingRevocations.delete(url);
+  }
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // Nothing to release.
+  }
+}
+
 /**
  * Stops handing out the local URL, so every URL built from now on is the server's. The
- * bytes behind it are let go a little later, for the views still showing it.
+ * bytes behind it are let go a little later, for the views still showing it, unless
+ * `immediate` is set (sign-out or account switch).
  */
-export function releasePendingFile(attachmentName: string) {
+export function releasePendingFile(attachmentName: string, immediate = false) {
   const url = urls.get(attachmentName);
   if (!url) return;
   urls.delete(attachmentName);
   notify();
-  setTimeout(() => {
-    try {
-      URL.revokeObjectURL(url);
-    } catch {
-      // Nothing to release.
-    }
-  }, REVOKE_DELAY_MS);
+  if (immediate) {
+    revokeUrl(url);
+  } else {
+    const timer = setTimeout(() => revokeUrl(url), REVOKE_DELAY_MS);
+    pendingRevocations.set(url, timer);
+  }
 }
 
-export function releaseAllPendingFiles() {
-  for (const name of [...urls.keys()]) releasePendingFile(name);
+export function releaseAllPendingFiles(immediate = false) {
+  for (const name of [...urls.keys()]) releasePendingFile(name, immediate);
+  if (immediate) {
+    for (const url of [...pendingRevocations.keys()]) revokeUrl(url);
+  }
 }

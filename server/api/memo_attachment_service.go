@@ -50,14 +50,19 @@ func (s *APIService) SetMemoAttachments(ctx context.Context, request *apipb.SetM
 		return nil, err
 	}
 	updatedTsSec := time.Now().Unix()
-	if err := s.applyMemoMutation(ctx, memo, prepared, &store.UpdateMemo{ID: memo.ID, UpdatedTs: &updatedTsSec, Policy: policy}, requiredAttachmentIDs, nil); err != nil {
+	removedAttachments, err := s.applyMemoMutationCommit(ctx, memo, prepared, &store.UpdateMemo{ID: memo.ID, UpdatedTs: &updatedTsSec, Policy: policy}, requiredAttachmentIDs, nil)
+	if err != nil {
 		return nil, err
 	}
+	s.recordMemoChange(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionUpsert)
 	_, _, memoMessage, err := s.buildUpdatedMemoState(ctx, memo.ID)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to build updated memo state")
 	}
 	s.dispatchMemoUpdatedSideEffects(ctx, memoMessage)
+	if err := s.cleanupDeletedAttachmentStorage(ctx, removedAttachments); err != nil {
+		return nil, status.Errorf(codes.Internal, "memo was updated but attachment storage cleanup failed: %v", err)
+	}
 
 	return &emptypb.Empty{}, nil
 }
@@ -199,12 +204,33 @@ func (s *APIService) applyMemoMutation(
 	requiredAttachmentIDs []int32,
 	referenceRelations *[]*store.MemoRelation,
 ) error {
+	removed, err := s.applyMemoMutationCommit(ctx, memo, prepared, memoUpdate, requiredAttachmentIDs, referenceRelations)
+	if err != nil {
+		return err
+	}
+	if err := s.cleanupDeletedAttachmentStorage(ctx, removed); err != nil {
+		return status.Errorf(codes.Internal, "memo was updated but attachment storage cleanup failed: %v", err)
+	}
+	return nil
+}
+
+// applyMemoMutationCommit applies the database transaction for a memo update and
+// returns removed attachments whose external storage must be cleaned up after
+// change-log, idempotency, and SSE bookkeeping completes.
+func (s *APIService) applyMemoMutationCommit(
+	ctx context.Context,
+	memo *store.Memo,
+	prepared *preparedMemoAttachments,
+	memoUpdate *store.UpdateMemo,
+	requiredAttachmentIDs []int32,
+	referenceRelations *[]*store.MemoRelation,
+) ([]*store.Attachment, error) {
 	user, err := s.fetchCurrentUser(ctx)
 	if err != nil {
-		return status.Error(codes.Internal, "failed to get current user")
+		return nil, status.Error(codes.Internal, "failed to get current user")
 	}
 	if user == nil {
-		return status.Error(codes.Unauthenticated, "user not authenticated")
+		return nil, status.Error(codes.Unauthenticated, "user not authenticated")
 	}
 	policy := &store.MemoWritePolicy{ActorUserID: user.ID}
 	if memoUpdate != nil && memoUpdate.Policy != nil {
@@ -213,14 +239,14 @@ func (s *APIService) applyMemoMutation(
 		memoUpdate.Policy = policy
 	}
 	if policy.ActorUserID != user.ID || (policy.SpaceAdminSpaceID == nil && !access.IsMemoCreatorOrInstanceAdmin(user, memo)) {
-		return status.Error(codes.PermissionDenied, "permission denied")
+		return nil, status.Error(codes.PermissionDenied, "permission denied")
 	}
 	if prepared == nil {
 		prepared = &preparedMemoAttachments{}
 	}
 	if len(prepared.removed) > 0 {
 		if _, err := s.validateAttachmentMotionGroupDeletion(ctx, prepared.removed); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	bindings, removedAttachmentIDs := buildMemoAttachmentMutationBindings(prepared)
@@ -250,12 +276,9 @@ func (s *APIService) applyMemoMutation(
 		mutation.ReferenceRelations = *referenceRelations
 	}
 	if err := s.Store.ApplyMemoMutation(ctx, mutation); err != nil {
-		return mapMemoWriteError(err, "failed to apply memo mutation")
+		return nil, mapMemoWriteError(err, "failed to apply memo mutation")
 	}
-	if err := s.cleanupDeletedAttachmentStorage(ctx, prepared.removed); err != nil {
-		return status.Errorf(codes.Internal, "memo was updated but attachment storage cleanup failed: %v", err)
-	}
-	return nil
+	return prepared.removed, nil
 }
 
 func (s *APIService) normalizeMemoAttachmentRequest(

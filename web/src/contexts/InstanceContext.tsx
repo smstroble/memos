@@ -1,10 +1,29 @@
 import { create } from "@bufbuild/protobuf";
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { getAccessToken, getAccessTokenSubject, hasStoredToken, subscribeAccessTokenChange } from "@/auth-state";
 import { instanceServiceClient } from "@/connect";
 import { useAccessSetting, useUpdateInstanceSetting } from "@/hooks/useInstanceQueries";
 import { getDevicePreferences, subscribeDevicePreferences } from "@/lib/device-preferences";
 import { isTransportFailure, withStartupTimeout } from "@/lib/offline/reachability";
-import { loadSnapshot, saveSnapshot } from "@/lib/offline/reading-copy";
+import {
+  type InstanceSnapshot,
+  loadSnapshot,
+  saveSnapshot,
+  stripCallerScopedProfile,
+  subscribeReadingCopyCleared,
+} from "@/lib/offline/reading-copy";
 import {
   InstanceProfile,
   InstanceProfile_AIFeaturesSchema,
@@ -31,6 +50,51 @@ const buildInstanceSettingName = (key: InstanceSetting_Key): string => {
   return `${instanceSettingNamePrefix}${keyName}`;
 };
 
+const GENERAL_SETTING_NAME = buildInstanceSettingName(InstanceSetting_Key.GENERAL);
+
+function mergeInstanceSettings(existing: InstanceSetting[], incoming: InstanceSetting[]): InstanceSetting[] {
+  if (existing.length === 0) return incoming;
+  const byName = new Map(existing.map((s) => [s.name, s]));
+  for (const setting of incoming) byName.set(setting.name, setting);
+  return Array.from(byName.values());
+}
+
+function resolveSnapshotProfile(snapshot: InstanceSnapshot, mayHaveSession: boolean): InstanceProfile {
+  const currentSubject = getAccessTokenSubject();
+  const ownerMatches = Boolean(mayHaveSession && currentSubject && snapshot.tokenSubject && snapshot.tokenSubject === currentSubject);
+  return ownerMatches ? snapshot.profile : stripCallerScopedProfile(snapshot.profile);
+}
+
+async function runFetchInstanceSettings(
+  names: string[],
+  generation: number,
+  fetchedSettingsRef: RefObject<Set<string>>,
+  settingsGenerationRef: RefObject<number>,
+  generalSettingRef: RefObject<InstanceSetting | undefined>,
+  setState: Dispatch<SetStateAction<InstanceState>>,
+): Promise<void> {
+  try {
+    const response = await instanceServiceClient.batchGetInstanceSettings({ names });
+    if (generation !== settingsGenerationRef.current) {
+      return;
+    }
+    const general = response.instanceSettings.find((setting) => setting.name === GENERAL_SETTING_NAME);
+    if (general) generalSettingRef.current = general;
+    const fetchedNames = new Set(response.instanceSettings.map((setting) => setting.name));
+    setState((prev) => ({
+      ...prev,
+      settings: [...prev.settings.filter((setting) => !fetchedNames.has(setting.name)), ...response.instanceSettings],
+    }));
+  } catch (error) {
+    if (generation === settingsGenerationRef.current) {
+      for (const name of names) {
+        fetchedSettingsRef.current.delete(name);
+      }
+    }
+    throw error;
+  }
+}
+
 interface InstanceState {
   profile: InstanceProfile;
   settings: InstanceSetting[];
@@ -53,15 +117,11 @@ interface InstanceContextValue extends InstanceState {
   initialize: () => Promise<void>;
   /** Loads the profile again, for a caller whose identity changed. */
   refreshProfile: () => Promise<void>;
+  /** Re-persists the cached instance snapshot once a verified user is attached. */
+  persistSnapshot: () => void;
   fetchSetting: (key: InstanceSetting_Key) => Promise<void>;
   fetchSettings: (keys: InstanceSetting_Key[]) => Promise<void>;
   updateSetting: (setting: InstanceSetting) => Promise<void>;
-}
-
-/** What is kept of the instance for a start with no server. */
-interface InstanceSnapshot {
-  profile: InstanceProfile;
-  settings: InstanceSetting[];
 }
 
 const InstanceContext = createContext<InstanceContextValue | null>(null);
@@ -77,20 +137,130 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
   });
 
   const fetchedSettingsRef = useRef<Set<string>>(new Set());
+  // Incremented whenever the access token changes or clears so in-flight admin/settings
+  // fetches from a prior account cannot commit into the next session's state.
+  const settingsGenerationRef = useRef(0);
+  // Tracks the latest public GENERAL setting so refreshProfile() can rebuild and persist
+  // the instance snapshot after sign-out or an account switch without a full page reload.
+  const generalSettingRef = useRef<InstanceSetting | undefined>(undefined);
   // The instance as the server last gave it, for the reading copy. Turning "Offline reading"
   // on in the middle of a session keeps it from that moment, not from the next start.
   const instanceRef = useRef<InstanceSnapshot | undefined>(undefined);
+  const profileGenerationRef = useRef(0);
+  const profileInFlightRef = useRef(false);
+
+  const clearCallerScopedState = useCallback(() => {
+    for (const name of [...fetchedSettingsRef.current]) {
+      if (name !== GENERAL_SETTING_NAME) fetchedSettingsRef.current.delete(name);
+    }
+    setState((prev) => ({
+      ...prev,
+      profile: stripCallerScopedProfile(prev.profile),
+      settings: prev.settings.filter((s) => s.name === GENERAL_SETTING_NAME),
+    }));
+  }, []);
+
+  // The profile differs by caller: the admin and the AI features are only sent to a signed-in
+  // user, so it is loaded again when the identity changes.
+  const loadProfile = useCallback(() => {
+    const generation = ++profileGenerationRef.current;
+    const requestSubject = getAccessTokenSubject();
+    profileInFlightRef.current = true;
+    return withStartupTimeout((signal) => instanceServiceClient.getInstanceProfile({}, { signal }))
+      .then((profile) => {
+        if (generation !== profileGenerationRef.current) return undefined;
+        profileInFlightRef.current = false;
+        const currentSubject = getAccessTokenSubject();
+        const safeProfile = requestSubject === currentSubject ? profile : stripCallerScopedProfile(profile);
+        // Managed attachment URLs are resolved against the instance URL, and the
+        // parser runs outside React (card layout estimation), so it reads the
+        // value from module scope rather than from this context.
+        setManagedAttachmentInstanceUrl(safeProfile.instanceUrl);
+        if (generalSettingRef.current && requestSubject === currentSubject) {
+          const snapshot: InstanceSnapshot = {
+            profile: safeProfile,
+            settings: [generalSettingRef.current],
+            tokenSubject: currentSubject,
+          };
+          instanceRef.current = snapshot;
+          void saveSnapshot("instance", "", snapshot);
+        }
+        setState((prev) => ({
+          ...prev,
+          profile: safeProfile,
+          isProfileInitialized: true,
+          profileLoaded: true,
+        }));
+        return safeProfile;
+      })
+      .catch(async (error) => {
+        if (generation !== profileGenerationRef.current) return undefined;
+        profileInFlightRef.current = false;
+        console.error("Failed to initialize instance profile:", error);
+        // With no answer from the server, use what was kept at the last start. Strip
+        // signed-in-only fields unless the active session subject matches the snapshot owner.
+        const snapshot = isTransportFailure(error) ? await loadSnapshot<InstanceSnapshot>("instance") : undefined;
+        if (generation !== profileGenerationRef.current) return undefined;
+        if (snapshot) {
+          const mayHaveSession = Boolean(getAccessToken()) || hasStoredToken();
+          const profile = resolveSnapshotProfile(snapshot.value, mayHaveSession);
+          setManagedAttachmentInstanceUrl(profile.instanceUrl);
+          setState((prev) => ({
+            ...prev,
+            profile,
+            settings: prev.settings.length > 0 ? prev.settings : snapshot.value.settings,
+            isProfileInitialized: true,
+            profileLoaded: true,
+          }));
+          return undefined;
+        }
+        setState((prev) => ({ ...prev, isProfileInitialized: true }));
+        return undefined;
+      });
+  }, []);
+
   useEffect(() => {
     let kept = getDevicePreferences().keepOnDevice;
-    const stop = subscribeDevicePreferences(() => {
+    const stopPrefs = subscribeDevicePreferences(() => {
       const keep = getDevicePreferences().keepOnDevice;
-      if (keep && !kept && instanceRef.current) void saveSnapshot("instance", "", instanceRef.current);
+      if (keep && !kept) {
+        const current = instanceRef.current;
+        const currentSubject = getAccessTokenSubject();
+        if (current && (!current.tokenSubject || !currentSubject || current.tokenSubject === currentSubject)) {
+          void saveSnapshot("instance", "", current);
+        } else {
+          void loadProfile();
+        }
+      }
       kept = keep;
     });
+    const stopCleared = subscribeReadingCopyCleared(() => {
+      const previousSubject = instanceRef.current?.tokenSubject;
+      const currentSubject = getAccessTokenSubject();
+      instanceRef.current = undefined;
+      // Same-user keepOnDevice toggles keep live React state intact; clears caused by
+      // sign-out or an account switch immediately strip caller-scoped profile data.
+      if (!currentSubject || (previousSubject && previousSubject !== currentSubject)) {
+        clearCallerScopedState();
+      }
+    });
+    const stopTokenChange = subscribeAccessTokenChange(() => {
+      settingsGenerationRef.current++;
+      const hadProfileInFlight = profileInFlightRef.current;
+      profileGenerationRef.current++;
+      profileInFlightRef.current = false;
+      instanceRef.current = undefined;
+      clearCallerScopedState();
+      if (hadProfileInFlight) {
+        void loadProfile();
+      }
+    });
     return () => {
-      stop();
+      stopPrefs();
+      stopCleared();
+      stopTokenChange();
     };
-  }, []);
+  }, [clearCallerScopedState, loadProfile]);
   const { data: queriedAccessSetting } = useAccessSetting();
   const { mutateAsync: updateAccessSetting } = useUpdateInstanceSetting();
 
@@ -103,7 +273,7 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
   }, [queriedAccessSetting, state.profile.accessMode]);
 
   const generalSetting = useMemo((): InstanceSetting_GeneralSetting => {
-    const setting = state.settings.find((s) => s.name === `${instanceSettingNamePrefix}GENERAL`);
+    const setting = state.settings.find((s) => s.name === GENERAL_SETTING_NAME);
     if (setting?.value.case === "generalSetting") {
       return setting.value.value;
     }
@@ -134,63 +304,36 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
     return create(InstanceSetting_AISettingSchema, {});
   }, [state.settings]);
 
-  // The profile differs by caller: the admin and the AI features are only sent to a signed-in
-  // user, so it is loaded again when the identity changes.
-  const loadProfile = useCallback(
-    () =>
-      withStartupTimeout((signal) => instanceServiceClient.getInstanceProfile({}, { signal }))
-        .then((profile) => {
-          // Managed attachment URLs are resolved against the instance URL, and the
-          // parser runs outside React (card layout estimation), so it reads the
-          // value from module scope rather than from this context.
-          setManagedAttachmentInstanceUrl(profile.instanceUrl);
-          setState((prev) => ({
-            ...prev,
-            profile,
-            isProfileInitialized: true,
-            profileLoaded: true,
-          }));
-          return profile;
-        })
-        .catch(async (error) => {
-          console.error("Failed to initialize instance profile:", error);
-          // With no answer from the server, use what was kept at the last start. It counts
-          // as loaded: an instance that had an admin then still has one.
-          const snapshot = isTransportFailure(error) ? await loadSnapshot<InstanceSnapshot>("instance") : undefined;
-          if (snapshot) {
-            setManagedAttachmentInstanceUrl(snapshot.value.profile.instanceUrl);
-            setState((prev) => ({
-              ...prev,
-              profile: snapshot.value.profile,
-              settings: prev.settings.length > 0 ? prev.settings : snapshot.value.settings,
-              isProfileInitialized: true,
-              profileLoaded: true,
-            }));
-            return undefined;
-          }
-          setState((prev) => ({ ...prev, isProfileInitialized: true }));
-          return undefined;
-        }),
-    [],
-  );
-
   const refreshProfile = useCallback(async () => {
     await loadProfile();
   }, [loadProfile]);
 
+  const persistSnapshot = useCallback(() => {
+    const current = instanceRef.current;
+    if (!current) return;
+    const currentSubject = getAccessTokenSubject();
+    if (current.tokenSubject && currentSubject && current.tokenSubject !== currentSubject) return;
+    void saveSnapshot("instance", "", current);
+  }, []);
+
   const initialize = useCallback(async () => {
     // Local-first cold boot: hydrate instance profile and general settings immediately from
-    // the kept snapshot so routing and shell metadata unlock before network round trips finish.
+    // the kept snapshot when a session token is present, stripping caller-scoped fields
+    // unless the active token subject matches the snapshot owner.
     let hydratedFromSnapshot = false;
-    if (!instanceRef.current) {
+    const mayHaveSession = Boolean(getAccessToken()) || hasStoredToken();
+    if (!instanceRef.current && mayHaveSession) {
+      const snapshotGeneration = profileGenerationRef.current;
       const snapshot = await loadSnapshot<InstanceSnapshot>("instance");
-      if (snapshot) {
+      if (snapshot && snapshotGeneration === profileGenerationRef.current && (Boolean(getAccessToken()) || hasStoredToken())) {
         hydratedFromSnapshot = true;
-        instanceRef.current = snapshot.value;
-        setManagedAttachmentInstanceUrl(snapshot.value.profile.instanceUrl);
+        const profile = resolveSnapshotProfile(snapshot.value, true);
+        const snapshotGeneral = snapshot.value.settings.find((s) => s.name === GENERAL_SETTING_NAME);
+        if (snapshotGeneral && !generalSettingRef.current) generalSettingRef.current = snapshotGeneral;
+        setManagedAttachmentInstanceUrl(profile.instanceUrl);
         setState((prev) => ({
           ...prev,
-          profile: snapshot.value.profile,
+          profile,
           settings: prev.settings.length > 0 ? prev.settings : snapshot.value.settings,
           isProfileInitialized: true,
           profileLoaded: true,
@@ -204,12 +347,13 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
       setState((prev) => ({ ...prev, isLoading: true }));
     }
 
+    const requestSubject = getAccessTokenSubject();
     const profileRequest = loadProfile();
 
     const settingsRequest = withStartupTimeout((signal) =>
       instanceServiceClient.batchGetInstanceSettings(
         {
-          names: [buildInstanceSettingName(InstanceSetting_Key.GENERAL)],
+          names: [GENERAL_SETTING_NAME],
         },
         { signal },
       ),
@@ -217,8 +361,9 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
       .then((settingsResponse) => {
         for (const setting of settingsResponse.instanceSettings) {
           fetchedSettingsRef.current.add(setting.name);
+          if (setting.name === GENERAL_SETTING_NAME) generalSettingRef.current = setting;
         }
-        setState((prev) => ({ ...prev, settings: settingsResponse.instanceSettings }));
+        setState((prev) => ({ ...prev, settings: mergeInstanceSettings(prev.settings, settingsResponse.instanceSettings) }));
         return settingsResponse.instanceSettings;
       })
       .catch(async (error) => {
@@ -226,7 +371,11 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
         // The settings alone got no answer: use the ones kept at the last start, so the
         // instance's own title and policies do not fall back to the defaults.
         const snapshot = isTransportFailure(error) ? await loadSnapshot<InstanceSnapshot>("instance") : undefined;
-        if (snapshot) setState((prev) => (prev.settings.length > 0 ? prev : { ...prev, settings: snapshot.value.settings }));
+        if (snapshot) {
+          const snapshotGeneral = snapshot.value.settings.find((s) => s.name === GENERAL_SETTING_NAME);
+          if (snapshotGeneral && !generalSettingRef.current) generalSettingRef.current = snapshotGeneral;
+          setState((prev) => (prev.settings.length > 0 ? prev : { ...prev, settings: snapshot.value.settings }));
+        }
         return undefined;
       });
 
@@ -234,8 +383,9 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
     // network round trip; the profile can unlock routing before settings settle.
     const [profile, settings] = await Promise.all([profileRequest, settingsRequest]);
     // Kept for a start with no server. Only the general setting is here, which every visitor may read.
-    if (profile && settings) {
-      const snapshot: InstanceSnapshot = { profile, settings };
+    const currentSubject = getAccessTokenSubject();
+    if (profile && settings && requestSubject === currentSubject) {
+      const snapshot: InstanceSnapshot = { profile, settings, tokenSubject: currentSubject };
       instanceRef.current = snapshot;
       void saveSnapshot("instance", "", snapshot);
     }
@@ -255,23 +405,12 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    const generation = settingsGenerationRef.current;
     for (const name of names) {
       fetchedSettingsRef.current.add(name);
     }
 
-    try {
-      const response = await instanceServiceClient.batchGetInstanceSettings({ names });
-      const fetchedNames = new Set(response.instanceSettings.map((setting) => setting.name));
-      setState((prev) => ({
-        ...prev,
-        settings: [...prev.settings.filter((setting) => !fetchedNames.has(setting.name)), ...response.instanceSettings],
-      }));
-    } catch (error) {
-      for (const name of names) {
-        fetchedSettingsRef.current.delete(name);
-      }
-      throw error;
-    }
+    await runFetchInstanceSettings(names, generation, fetchedSettingsRef, settingsGenerationRef, generalSettingRef, setState);
   }, []);
 
   const fetchSetting = useCallback(async (key: InstanceSetting_Key) => {
@@ -284,25 +423,45 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
     if (fetchedSettingsRef.current.has(name)) {
       return;
     }
+    const generation = settingsGenerationRef.current;
     fetchedSettingsRef.current.add(name);
     try {
       const setting = await instanceServiceClient.getInstanceSetting({ name });
+      if (generation !== settingsGenerationRef.current) {
+        return;
+      }
+      if (setting.name === GENERAL_SETTING_NAME) {
+        generalSettingRef.current = setting;
+      }
       setState((prev) => ({
         ...prev,
         settings: [...prev.settings.filter((s) => s.name !== setting.name), setting],
       }));
     } catch (error) {
-      fetchedSettingsRef.current.delete(name);
+      if (generation === settingsGenerationRef.current) {
+        fetchedSettingsRef.current.delete(name);
+      }
       throw error;
     }
   }, []);
 
   const updateSetting = useCallback(
     async (setting: InstanceSetting) => {
+      const generation = settingsGenerationRef.current;
       const isAccessSetting = setting.value.case === "accessSetting";
       const updatedSetting = isAccessSetting
         ? await updateAccessSetting(setting)
         : await instanceServiceClient.updateInstanceSetting({ instanceSetting: setting });
+      if (generation !== settingsGenerationRef.current) {
+        return;
+      }
+      if (updatedSetting.name === GENERAL_SETTING_NAME) {
+        generalSettingRef.current = updatedSetting;
+        if (instanceRef.current) {
+          instanceRef.current = { ...instanceRef.current, settings: [updatedSetting] };
+          void saveSnapshot("instance", "", instanceRef.current);
+        }
+      }
       setState((prev) => ({
         ...prev,
         profile:
@@ -339,6 +498,7 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
       aiSetting,
       initialize,
       refreshProfile,
+      persistSnapshot,
       fetchSetting,
       fetchSettings,
       updateSetting,
@@ -352,6 +512,7 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
       aiSetting,
       initialize,
       refreshProfile,
+      persistSnapshot,
       fetchSetting,
       fetchSettings,
       updateSetting,

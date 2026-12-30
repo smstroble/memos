@@ -176,6 +176,7 @@ CREATE TABLE memo_change_log (
 );
 
 CREATE INDEX idx_memo_change_log_creator_seq ON memo_change_log(creator_id, seq);
+CREATE INDEX idx_memo_change_log_creator_memo_action_ts ON memo_change_log(creator_id, memo_uid, action, changed_ts);
 
 -- idempotency_record
 CREATE TABLE idempotency_record (

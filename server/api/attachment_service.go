@@ -285,6 +285,7 @@ func (s *APIService) persistAttachment(ctx context.Context, create *store.Attach
 		return nil, createErr
 	}
 	if create.MemoID != nil {
+		s.recordMemoChangeByMemoID(ctx, create.MemoID, store.MemoChangeActionUpsert)
 		s.SSEHub.publishMemoChanged()
 	}
 
@@ -430,14 +431,21 @@ func (s *APIService) UpdateAttachment(ctx context.Context, request *apipb.Update
 	if err != nil {
 		// The update already committed, and the current memo binding is unknown.
 		// Publish conservatively so clients do not retain stale memo state.
+		if attachment.MemoID != nil {
+			s.recordMemoChangeByMemoID(ctx, attachment.MemoID, store.MemoChangeActionUpsert)
+		}
 		s.SSEHub.publishMemoChanged()
 		return nil, status.Errorf(codes.Internal, "attachment was updated but failed to reload: %v", err)
 	}
 	if updatedAttachment == nil {
+		if attachment.MemoID != nil {
+			s.recordMemoChangeByMemoID(ctx, attachment.MemoID, store.MemoChangeActionUpsert)
+		}
 		s.SSEHub.publishMemoChanged()
 		return nil, status.Error(codes.Internal, "attachment was updated but no longer exists")
 	}
 	if updatedAttachment.MemoID != nil {
+		s.recordMemoChangeByMemoID(ctx, updatedAttachment.MemoID, store.MemoChangeActionUpsert)
 		s.SSEHub.publishMemoChanged()
 	}
 	return convertAttachmentFromStore(updatedAttachment), nil
@@ -637,6 +645,18 @@ func (s *APIService) deleteAttachmentsAtomically(ctx context.Context, user *stor
 		return mapMemoWriteError(err, "failed to delete attachments")
 	}
 	if attachmentsIncludeMemo(attachments) {
+		seenMemoIDs := make(map[int32]struct{})
+		for _, attachment := range attachments {
+			if attachment == nil || attachment.MemoID == nil {
+				continue
+			}
+			memoID := *attachment.MemoID
+			if _, ok := seenMemoIDs[memoID]; ok {
+				continue
+			}
+			seenMemoIDs[memoID] = struct{}{}
+			s.recordMemoChangeByMemoID(ctx, &memoID, store.MemoChangeActionUpsert)
+		}
 		s.SSEHub.publishMemoChanged()
 	}
 	if err := s.cleanupDeletedAttachmentStorage(ctx, attachments); err != nil {

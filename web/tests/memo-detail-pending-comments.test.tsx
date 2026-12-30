@@ -11,7 +11,13 @@ import { type Memo, MemoSchema } from "@/types/proto/api/memo_service_pb";
 const state = vi.hoisted(() => ({ getMemo: vi.fn(), listMemos: vi.fn(), pending: [] as unknown[] }));
 
 vi.mock("@/connect", () => ({ memoServiceClient: { getMemo: state.getMemo, listMemos: state.listMemos } }));
-vi.mock("@/hooks/useOutbox", () => ({ usePendingComments: () => state.pending }));
+vi.mock("@/hooks/useOutbox", () => ({
+  usePendingComments: () => state.pending,
+  useMutationOutboxRecords: () => [],
+  useMutationOutboxAvailable: () => false,
+  useOutboxUser: () => "users/alice",
+  usePendingFilesVersion: () => 0,
+}));
 vi.mock("@/contexts/AuthContext", () => ({ useAuth: () => ({ currentUser: { name: "users/alice" }, isInitialized: true }) }));
 vi.mock("@/contexts/InstanceContext", () => ({ useInstance: () => ({ isInitialized: true }) }));
 vi.mock("@/contexts/AppSidebarContext", () => ({ useAppSidebar: () => ({ setMemoDetail: vi.fn() }) }));

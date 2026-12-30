@@ -21,7 +21,7 @@ func (d *DB) DeleteSpace(ctx context.Context, delete *store.DeleteSpace) (*store
 	if err := requirePostgresSpaceDeleteAdmin(ctx, tx, delete); err != nil {
 		return nil, err
 	}
-	memoIDs, err := listPostgresSpaceDeleteMemoIDs(ctx, tx, delete.ID)
+	memoIDs, deletedMemos, err := listPostgresSpaceDeleteMemos(ctx, tx, delete.ID)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to collect assigned memos")
 	}
@@ -44,7 +44,7 @@ func (d *DB) DeleteSpace(ctx context.Context, delete *store.DeleteSpace) (*store
 	if err := tx.Commit(); err != nil {
 		return nil, errors.Wrap(err, "failed to commit space deletion")
 	}
-	return &store.DeleteSpaceResult{Attachments: attachments}, nil
+	return &store.DeleteSpaceResult{Attachments: attachments, DeletedMemos: deletedMemos}, nil
 }
 
 func requirePostgresSpaceDeleteAdmin(ctx context.Context, tx *sql.Tx, delete *store.DeleteSpace) error {
@@ -75,21 +75,24 @@ func requirePostgresSpaceDeleteAdmin(ctx context.Context, tx *sql.Tx, delete *st
 	return nil
 }
 
-func listPostgresSpaceDeleteMemoIDs(ctx context.Context, tx *sql.Tx, spaceID int32) ([]int32, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT id FROM memo WHERE space_id = $1 ORDER BY id", spaceID)
+func listPostgresSpaceDeleteMemos(ctx context.Context, tx *sql.Tx, spaceID int32) ([]int32, []store.DeletedMemoRef, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT id, uid, creator_id FROM memo WHERE space_id = $1 ORDER BY id", spaceID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	ids := make([]int32, 0)
+	refs := make([]store.DeletedMemoRef, 0)
 	for rows.Next() {
 		var id int32
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		var ref store.DeletedMemoRef
+		if err := rows.Scan(&id, &ref.UID, &ref.CreatorID); err != nil {
+			return nil, nil, err
 		}
 		ids = append(ids, id)
+		refs = append(refs, ref)
 	}
-	return ids, rows.Err()
+	return ids, refs, rows.Err()
 }
 
 func deletePostgresMemoSetTx(ctx context.Context, tx *sql.Tx, memoIDs []int32) ([]*store.Attachment, error) {

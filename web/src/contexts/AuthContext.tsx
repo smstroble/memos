@@ -1,13 +1,44 @@
 import { Code } from "@connectrpc/connect";
-import { useQueryClient } from "@tanstack/react-query";
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { clearAccessToken, getAccessToken, hasStoredToken } from "@/auth-state";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  acknowledgeAccountSwitch,
+  clearAccessToken,
+  getAccessToken,
+  getAccessTokenSubject,
+  hasStoredToken,
+  subscribeAccessTokenChange,
+} from "@/auth-state";
 import { authServiceClient, refreshAccessToken, userServiceClient } from "@/connect";
 import { userKeys } from "@/hooks/useUserQueries";
 import { getDevicePreferences, subscribeDevicePreferences } from "@/lib/device-preferences";
 import { hasConnectCode } from "@/lib/error";
+import { clearDrafts } from "@/lib/offline/drafts";
+import { discardMutationOutboxForUser, setMutationOutboxUser } from "@/lib/offline/mutation-outbox";
+import { discardOutboxForUser, loadOutbox, setOutboxUser } from "@/lib/offline/outbox";
+import { releaseAllPendingFiles } from "@/lib/offline/pending-files";
 import { isTransportFailure, withStartupTimeout } from "@/lib/offline/reachability";
-import { clearReadingCopy, loadSnapshot, saveSnapshot, setReadingCopyUser, updateSnapshotTags } from "@/lib/offline/reading-copy";
+import {
+  clearReadingCopy,
+  getStoredAccountOwner,
+  loadSnapshot,
+  saveSnapshot,
+  setReadingCopyUser,
+  updateSnapshotTags,
+} from "@/lib/offline/reading-copy";
+import { loadReplica } from "@/lib/offline/replica";
 import { showErrorToast } from "@/lib/toast";
 import type {
   User,
@@ -43,11 +74,14 @@ interface AuthState {
    * answers, and only then can the session turn out to have ended.
    */
   isFromSnapshot: boolean;
+  /** True while background server revalidation is actively in flight for an initialized session. */
+  isRevalidating: boolean;
 }
 
 /** What is kept of the account for a start with no server. Webhook settings stay out: they hold addresses and secrets. */
 interface AccountSnapshot {
   currentUser: User;
+  tokenSubject?: string;
   userGeneralSetting: UserSetting_GeneralSetting | undefined;
   userTagsSetting: UserSetting_TagsSetting | undefined;
   userEditorSetting: UserSetting_EditorSetting | undefined;
@@ -78,10 +112,8 @@ const UNAUTHENTICATED_STATE: AuthState = {
   isLoading: false,
   isServerUnreachable: false,
   isFromSnapshot: false,
+  isRevalidating: false,
 };
-
-/** The server answered that there is no session, or that it no longer accepts this one. */
-const isRefusal = (error: unknown) => hasConnectCode(error, Code.Unauthenticated, Code.PermissionDenied);
 
 /**
  * The server could not say whether the session is good: it gave no answer, or it answered
@@ -106,10 +138,13 @@ const PENDING_STATE: AuthState = {
   isLoading: true,
   isServerUnreachable: false,
   isFromSnapshot: false,
+  isRevalidating: false,
 };
 
 /** Startup stopped because the server did not answer. The identity stays unsettled. */
 const UNREACHABLE_STATE: AuthState = { ...PENDING_STATE, isLoading: false, isServerUnreachable: true };
+
+const CLEANUP_TIMEOUT_MS = 2_000;
 
 async function fetchUserSettings(userName: string, signal?: AbortSignal) {
   const { userSettings: settings } = await userServiceClient.listUserSettings({ parent: userName }, signal ? { signal } : undefined);
@@ -125,114 +160,129 @@ async function fetchUserSettings(userName: string, signal?: AbortSignal) {
   };
 }
 
-export function AuthProvider({ children }: { children: ReactNode }) {
-  const queryClient = useQueryClient();
-  const [state, setState] = useState<AuthState>(PENDING_STATE);
-  // Counts each start and each sign-out. A start that is still waiting on the server when
-  // the user signs out, or when another start begins, must not publish what it then learns.
-  const generationRef = useRef(0);
-  const settingsRequest = useRef(0);
-  // Set from the moment a sign-out starts until its cleanup here has finished. No start
-  // begins in between: it could read the account just before the server ends the session.
-  const signingOutRef = useRef(false);
-  // The account as the server last gave it, for the reading copy. Turning "Offline reading"
-  // on in the middle of a session keeps it from that moment, not from the next start.
-  // It is forgotten wherever the session is found to be gone, so the switch cannot keep an
-  // account whose session the server has ended.
-  const accountRef = useRef<AccountSnapshot | undefined>(undefined);
-  useEffect(() => {
-    let kept = getDevicePreferences().keepOnDevice;
-    const stop = subscribeDevicePreferences(() => {
-      const keep = getDevicePreferences().keepOnDevice;
-      const account = accountRef.current;
-      if (keep && !kept && account) void saveSnapshot("account", account.currentUser.name, account);
-      kept = keep;
+function snapshotMatchesToken(snapshot: { user: string; value: AccountSnapshot }): boolean {
+  if (snapshot.user !== snapshot.value.currentUser.name) return false;
+  const currentSubject = getAccessTokenSubject();
+  return Boolean(currentSubject && snapshot.value.tokenSubject && snapshot.value.tokenSubject === currentSubject);
+}
+
+async function withCleanupTimeout(work: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CLEANUP_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface AuthRefs {
+  generationRef: RefObject<number>;
+  signingOutRef: RefObject<boolean>;
+  initializingRef: RefObject<boolean>;
+  accountRef: RefObject<AccountSnapshot | undefined>;
+  activeUserRef: RefObject<string | undefined>;
+}
+
+type ResetLocalSessionFn = (options?: { clearToken?: boolean; clearStorage?: boolean; preserveActiveUser?: boolean }) => Promise<void>;
+
+async function runAuthInitialize(params: {
+  options?: { skipSnapshot?: boolean };
+  refs: AuthRefs;
+  queryClient: QueryClient;
+  resetLocalSession: ResetLocalSessionFn;
+  setState: Dispatch<SetStateAction<AuthState>>;
+}): Promise<void> {
+  const { options, refs, queryClient, resetLocalSession, setState } = params;
+  if (refs.signingOutRef.current) return;
+  const generation = ++refs.generationRef.current;
+  refs.initializingRef.current = true;
+  const superseded = () => generation !== refs.generationRef.current;
+  const existingAccountUser = refs.accountRef.current?.currentUser.name;
+  const mayHaveSession = Boolean(getAccessToken()) || hasStoredToken();
+
+  let knownUser: string | undefined = existingAccountUser;
+  const applyAccountSnapshot = (snapshot: { user: string; value: AccountSnapshot }, revalidating: boolean) => {
+    knownUser = snapshot.user;
+    refs.accountRef.current = snapshot.value;
+    const { currentUser, tokenSubject: _subject, ...settings } = snapshot.value;
+    refs.activeUserRef.current = currentUser.name;
+    // Keep reading-copy writes disabled until getCurrentUser confirms this session's identity.
+    setReadingCopyUser(currentUser.name, { readOnly: true });
+    queryClient.setQueryData(userKeys.currentUser(), currentUser);
+    queryClient.setQueryData(userKeys.detail(currentUser.name), currentUser);
+    setState({
+      currentUser,
+      ...settings,
+      userWebhooksSetting: undefined,
+      isIdentityInitialized: true,
+      isUserSettingsInitialized: true,
+      isInitialized: true,
+      isLoading: false,
+      isServerUnreachable: false,
+      isFromSnapshot: true,
+      isRevalidating: revalidating,
     });
-    return () => {
-      stop();
-    };
-  }, []);
+  };
 
-  const initialize = useCallback(async () => {
-    // `initialize` also runs after sign-in, when the previous unauthenticated
-    // state is already marked initialized. Reset the full-readiness flag so
-    // consumers cannot render with the new identity and stale/default settings.
-    if (signingOutRef.current) return;
-    const generation = ++generationRef.current;
-    const superseded = () => generation !== generationRef.current;
-    const hadAccount = accountRef.current !== undefined;
-    const mayHaveSession = Boolean(getAccessToken()) || (typeof hasStoredToken === "function" && hasStoredToken());
+  const clearSessionCaches = () => withCleanupTimeout(resetLocalSession({ clearToken: true, clearStorage: true }));
 
+  const startWithoutServer = async (verified?: string) => {
+    if (knownUser && (verified === undefined || knownUser === verified)) {
+      setState((prev) => ({ ...prev, isRevalidating: false, isFromSnapshot: verified === undefined }));
+      return;
+    }
+    const hasSessionToken = Boolean(getAccessToken()) || hasStoredToken();
+    if ((options?.skipSnapshot || !hasSessionToken) && verified === undefined) {
+      refs.accountRef.current = undefined;
+      refs.activeUserRef.current = undefined;
+      setState(UNREACHABLE_STATE);
+      return;
+    }
+    const snapshot = await loadSnapshot<AccountSnapshot>("account");
+    if (superseded()) return;
+    if (!snapshot || !snapshotMatchesToken(snapshot) || (verified !== undefined && snapshot.user !== verified)) {
+      refs.accountRef.current = undefined;
+      refs.activeUserRef.current = undefined;
+      setState(UNREACHABLE_STATE);
+      return;
+    }
+    applyAccountSnapshot(snapshot, false);
+  };
+
+  try {
     // Local-first cold boot: hydrate immediately from the kept account snapshot when a
-    // session token exists on this device, then revalidate against the server in the
-    // background without blocking first render on flaky or offline connections.
-    let hydratedSnapshotUser: string | undefined;
-    const applyAccountSnapshot = (snapshot: { user: string; value: AccountSnapshot }) => {
-      hydratedSnapshotUser = snapshot.user;
-      accountRef.current = snapshot.value;
-      const { currentUser, ...settings } = snapshot.value;
-      setReadingCopyUser(currentUser.name);
-      queryClient.setQueryData(userKeys.currentUser(), currentUser);
-      queryClient.setQueryData(userKeys.detail(currentUser.name), currentUser);
-      setState({
-        currentUser,
-        ...settings,
-        userWebhooksSetting: undefined,
-        isIdentityInitialized: true,
-        isUserSettingsInitialized: true,
-        isInitialized: true,
-        isLoading: false,
-        isServerUnreachable: false,
-        isFromSnapshot: true,
-      });
-    };
-
-    if (!hadAccount && mayHaveSession) {
+    // session token exists on this device, then revalidate against the server in the background.
+    if (!options?.skipSnapshot && !existingAccountUser && mayHaveSession) {
       const snapshot = await loadSnapshot<AccountSnapshot>("account");
       if (superseded()) return;
-      if (snapshot && snapshot.user === snapshot.value.currentUser.name) {
-        applyAccountSnapshot(snapshot);
+      if (snapshot && snapshotMatchesToken(snapshot)) {
+        applyAccountSnapshot(snapshot, true);
       }
     }
 
-    if (!hydratedSnapshotUser) {
+    if (knownUser) {
+      setState((prev) => (prev.isRevalidating ? prev : { ...prev, isRevalidating: true }));
+    } else {
       // `isServerUnreachable` is left as it is: while a retry runs, the retry screen stays up.
       setState((prev) => ({
         ...prev,
         isUserSettingsInitialized: false,
         isInitialized: false,
         isLoading: true,
+        isRevalidating: false,
       }));
     }
 
-    // With no answer from the server, start as the user the app last started as, from the
-    // copy kept then. Without a copy the identity stays unknown and the retry screen shows.
-    // `verified` is the account the server has just confirmed, when it got that far: a copy
-    // kept for anyone else is not this session's to show.
-    const startWithoutServer = async (verified?: string) => {
-      if (hydratedSnapshotUser && (verified === undefined || hydratedSnapshotUser === verified)) {
-        return;
-      }
-      const snapshot = await loadSnapshot<AccountSnapshot>("account");
-      if (superseded()) return;
-      if (!snapshot || snapshot.user !== snapshot.value.currentUser.name || (verified !== undefined && snapshot.user !== verified)) {
-        accountRef.current = undefined;
-        setState(UNREACHABLE_STATE);
-        return;
-      }
-      applyAccountSnapshot(snapshot);
-    };
-
-    // Try to get or refresh the access token.
-    // This handles PWA isolated storage scenarios (e.g., iOS Safari) where localStorage
-    // may be empty but a valid HTTP-only refresh token cookie still exists.
-    // getAccessToken() returns a cached token or loads from localStorage if valid.
+    // Try to get or refresh the access token (handles PWA isolated storage with an HTTP-only refresh cookie).
     if (!getAccessToken()) {
       try {
-        await withStartupTimeout(() => refreshAccessToken());
+        await withStartupTimeout((signal) => refreshAccessToken(signal));
       } catch (error) {
-        // No answer, or a server error, is not a refusal: whether a session exists is still
-        // unknown. Nothing is deleted, and the app starts from the kept copy or waits.
         if (isServerTrouble(error)) {
           await startWithoutServer();
           return;
@@ -241,14 +291,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (superseded()) return;
     }
 
-    // If we still don't have a token after refresh attempt, skip getCurrentUser call
-    // to avoid unnecessary network request for unauthenticated users.
     if (!getAccessToken()) {
-      // No session, or one the server no longer accepts. What was kept for a user must not
-      // outlive it; for a visitor who never signed in there is nothing to delete.
-      setReadingCopyUser(undefined);
-      void clearReadingCopy();
-      accountRef.current = undefined;
+      await clearSessionCaches();
+      if (superseded()) return;
       setState(UNAUTHENTICATED_STATE);
       return;
     }
@@ -258,28 +303,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const { user: currentUser } = await withStartupTimeout((signal) => authServiceClient.getCurrentUser({}, { signal }));
       if (superseded()) return;
 
-      if (!currentUser) {
-        clearAccessToken();
-        setReadingCopyUser(undefined);
-        void clearReadingCopy();
-        accountRef.current = undefined;
+      if (!currentUser || !getAccessToken()) {
+        await clearSessionCaches();
+        if (superseded()) return;
         setState(UNAUTHENTICATED_STATE);
         return;
       }
 
       verified = currentUser.name;
-      // Known before any view mounts, so each view finds its last data in the reading copy.
-      setReadingCopyUser(currentUser.name);
+      refs.activeUserRef.current = currentUser.name;
+      const storedOwner = !knownUser ? await getStoredAccountOwner() : undefined;
+      if (superseded()) return;
+      const priorSnapshotUser = knownUser ?? storedOwner;
+      const switchedAccount = Boolean(priorSnapshotUser && priorSnapshotUser !== currentUser.name);
+      if (switchedAccount) {
+        await resetLocalSession({ clearStorage: true, preserveActiveUser: true });
+        if (superseded()) return;
+      }
+      // Identity is server-verified: allow reading-copy view writes, outbox binding, and background sync.
+      setReadingCopyUser(currentUser.name, { readOnly: false });
+      setOutboxUser(currentUser.name);
+      setMutationOutboxUser(currentUser.name);
 
-      // Publish the verified identity immediately so route modules and their
-      // data queries can start while display-sensitive settings are loading.
-      // When already hydrated from the same user's snapshot, keep settings ready to avoid UI flicker.
       setState((prev) => ({
         ...prev,
         currentUser,
         isIdentityInitialized: true,
-        ...(hydratedSnapshotUser && hydratedSnapshotUser !== currentUser.name
-          ? { isUserSettingsInitialized: false, isInitialized: false, isFromSnapshot: false }
+        isFromSnapshot: false,
+        ...(switchedAccount
+          ? {
+              userGeneralSetting: undefined,
+              userWebhooksSetting: undefined,
+              userTagsSetting: undefined,
+              userEditorSetting: undefined,
+              isUserSettingsInitialized: false,
+              isInitialized: false,
+            }
           : {}),
       }));
 
@@ -298,61 +357,173 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isLoading: false,
         isServerUnreachable: false,
         isFromSnapshot: false,
+        isRevalidating: false,
       });
       const snapshot: AccountSnapshot = {
         currentUser,
+        tokenSubject: getAccessTokenSubject(),
         userGeneralSetting: settings.userGeneralSetting,
         userTagsSetting: settings.userTagsSetting,
         userEditorSetting: settings.userEditorSetting,
       };
-      accountRef.current = snapshot;
+      refs.accountRef.current = snapshot;
       void saveSnapshot("account", currentUser.name, snapshot);
     } catch (error) {
       if (superseded()) return;
       console.error("Failed to initialize auth:", error);
-      // Only a refusal ends the session. With no answer, or a server error, the token is
-      // kept, so the app starts as this user once the server is well again.
       if (isServerTrouble(error)) {
         await startWithoutServer(verified);
         return;
       }
-      // When the server refused the session, what was kept for it must not outlive it.
-      if (isRefusal(error)) {
-        setReadingCopyUser(undefined);
-        void clearReadingCopy();
-      }
-      clearAccessToken();
-      accountRef.current = undefined;
+      // Fail closed: whenever we drop the session token to enter UNAUTHENTICATED_STATE,
+      // always purge any persisted reading copy so prior-account snapshots/caches cannot linger.
+      await clearSessionCaches();
+      if (superseded()) return;
       setState(UNAUTHENTICATED_STATE);
     }
-  }, [queryClient]);
+  } finally {
+    if (generation === refs.generationRef.current) {
+      refs.initializingRef.current = false;
+    }
+  }
+}
 
-  const logout = useCallback(async () => {
-    signingOutRef.current = true;
-    generationRef.current++;
-    accountRef.current = undefined;
+async function runAuthLogout(params: {
+  refs: AuthRefs;
+  resetLocalSession: ResetLocalSessionFn;
+  setState: Dispatch<SetStateAction<AuthState>>;
+}): Promise<void> {
+  const { refs, resetLocalSession, setState } = params;
+  const signingOutUser = refs.activeUserRef.current ?? refs.accountRef.current?.currentUser.name;
+  refs.signingOutRef.current = true;
+  refs.generationRef.current++;
+  refs.initializingRef.current = false;
+  refs.accountRef.current = undefined;
+  refs.activeUserRef.current = undefined;
+  try {
+    await withStartupTimeout((signal) => authServiceClient.signOut({}, { signal }));
+  } catch (error) {
+    console.error("[AuthContext] Failed to sign out:", error);
+  } finally {
+    refs.generationRef.current++;
+    refs.initializingRef.current = false;
+    const clearReadingCopyPromise = resetLocalSession({ clearToken: true, clearStorage: true });
+    setState(UNAUTHENTICATED_STATE);
     try {
-      await authServiceClient.signOut({});
-    } catch (error) {
-      console.error("[AuthContext] Failed to sign out:", error);
+      await Promise.allSettled([
+        clearReadingCopyPromise,
+        signingOutUser ? discardMutationOutboxForUser(signingOutUser) : undefined,
+        signingOutUser ? loadOutbox().then(() => discardOutboxForUser(signingOutUser)) : undefined,
+        signingOutUser ? clearDrafts(signingOutUser) : undefined,
+      ]);
     } finally {
-      // Once more, as the sign-out takes effect here: a start that began while the server
-      // was being told must not publish the account after this.
-      generationRef.current++;
-      // Again: a start that was already under way may have filled it in since.
-      accountRef.current = undefined;
-      clearAccessToken();
-      setState(UNAUTHENTICATED_STATE);
-      queryClient.clear();
-      // Signing out leaves nothing of the account in this browser.
-      setReadingCopyUser(undefined);
-      try {
-        await clearReadingCopy();
-      } finally {
-        signingOutRef.current = false;
-      }
+      refs.signingOutRef.current = false;
     }
-  }, [queryClient]);
+  }
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  const [state, setState] = useState<AuthState>(PENDING_STATE);
+  const generationRef = useRef(0);
+  const settingsRequest = useRef(0);
+  const signingOutRef = useRef(false);
+  const initializingRef = useRef(false);
+  // Prevents AuthProvider's own clearAccessToken() call inside resetLocalSession()
+  // from re-entering subscribeAccessTokenChange and self-superseding initialize().
+  const suppressingTokenChangeRef = useRef(false);
+  const accountRef = useRef<AccountSnapshot | undefined>(undefined);
+  const activeUserRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    let kept = getDevicePreferences().keepOnDevice;
+    const stop = subscribeDevicePreferences(() => {
+      const keep = getDevicePreferences().keepOnDevice;
+      const account = accountRef.current;
+      if (keep && !kept && account) void saveSnapshot("account", account.currentUser.name, account);
+      kept = keep;
+    });
+    return () => {
+      stop();
+    };
+  }, []);
+
+  const resetLocalSession = useCallback(
+    (options?: { clearToken?: boolean; clearStorage?: boolean; preserveActiveUser?: boolean }): Promise<void> => {
+      accountRef.current = undefined;
+      if (!options?.preserveActiveUser) {
+        activeUserRef.current = undefined;
+      }
+      // Revoke active and delayed blob URLs immediately BEFORE unbinding outboxes so no
+      // prior-user attachment URL lingers in browser memory.
+      releaseAllPendingFiles(true);
+      setReadingCopyUser(undefined);
+      setOutboxUser(undefined);
+      setMutationOutboxUser(undefined);
+      queryClient.clear();
+      if (options?.clearToken) {
+        suppressingTokenChangeRef.current = true;
+        clearAccessToken();
+        suppressingTokenChangeRef.current = false;
+      }
+      void loadReplica(undefined);
+      if (options?.clearStorage) {
+        return clearReadingCopy().catch(() => undefined);
+      }
+      return Promise.resolve();
+    },
+    [queryClient],
+  );
+
+  const initialize = useCallback(
+    (options?: { skipSnapshot?: boolean }) =>
+      runAuthInitialize({
+        options,
+        refs: { generationRef, signingOutRef, initializingRef, accountRef, activeUserRef },
+        queryClient,
+        resetLocalSession,
+        setState,
+      }),
+    [queryClient, resetLocalSession],
+  );
+
+  // Keep follower tabs synchronized when another tab signs out or switches accounts (or when
+  // an imperative auth failure on a public route clears the revoked token in this tab).
+  useEffect(() => {
+    return subscribeAccessTokenChange((event) => {
+      if (signingOutRef.current || suppressingTokenChangeRef.current) return;
+      if (event.type === "clear") {
+        if (!initializingRef.current && !activeUserRef.current && !accountRef.current) return;
+        generationRef.current++;
+        initializingRef.current = false;
+        void resetLocalSession();
+        setState(UNAUTHENTICATED_STATE);
+        return;
+      }
+      // Clear only in-memory state in the follower tab so a late/throttled tab cannot race
+      // with and wipe the newly signed-in account's persisted snapshots or replica;
+      // initialize({ skipSnapshot: true }) verifies the new identity and clears stale disk
+      // caches only if the on-disk owner still mismatches.
+      const switchGen = ++generationRef.current;
+      initializingRef.current = false;
+      setState(PENDING_STATE);
+      void resetLocalSession().then(() => {
+        if (switchGen !== generationRef.current || signingOutRef.current) return;
+        acknowledgeAccountSwitch();
+        void initialize({ skipSnapshot: true });
+      });
+    });
+  }, [initialize, resetLocalSession]);
+
+  const logout = useCallback(
+    () =>
+      runAuthLogout({
+        refs: { generationRef, signingOutRef, initializingRef, accountRef, activeUserRef },
+        resetLocalSession,
+        setState,
+      }),
+    [resetLocalSession],
+  );
 
   const keepTags = useCallback(async (user: string, userTagsSetting: UserSetting_TagsSetting | undefined) => {
     const account = accountRef.current;
@@ -397,6 +568,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const setCurrentUser = useCallback(
     (user: User | undefined) => {
       const previousUser = queryClient.getQueryData<User>(userKeys.currentUser());
+      activeUserRef.current = user?.name;
       setState((prev) => ({ ...prev, currentUser: user }));
       if (user) {
         queryClient.setQueryData(userKeys.currentUser(), user);

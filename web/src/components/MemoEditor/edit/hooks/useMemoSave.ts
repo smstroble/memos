@@ -3,11 +3,16 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { useNewMemo } from "@/contexts/NewMemoContext";
 import { attachmentKeys } from "@/hooks/useAttachmentQueries";
-import { findMemoRecord, memoDetailQueryOptions, memoKeys, useCreateMemo, useUpdateMemo } from "@/hooks/useMemoQueries";
+import { findMemoRecord, getServerConfirmedMemo, memoDetailQueryOptions, useCreateMemo, useUpdateMemo } from "@/hooks/useMemoQueries";
 import { userKeys, userUsageQueryOptions } from "@/hooks/useUserQueries";
 import { describeQuota, handleError } from "@/lib/error";
 import { findSizeLimitRefusal } from "@/lib/offline/limits";
-import { applyPendingMutationToMemo, enqueueMemoUpdate, isMutationOutboxAvailable } from "@/lib/offline/mutation-outbox";
+import {
+  canQueueOfflineMemoMutation,
+  getPendingMutation,
+  queueMemoUpdateAndProject,
+  shouldRouteMemoMutationOffline,
+} from "@/lib/offline/mutation-outbox";
 import { canQueueMemo, getOutboxUser, getPendingMemo, updateQueuedMemo } from "@/lib/offline/outbox";
 import { requestOutboxDrain } from "@/lib/offline/outbox-drain";
 import { getReachability, isTransportFailure } from "@/lib/offline/reachability";
@@ -80,12 +85,7 @@ export function useMemoSave({
     // refuse it all the same, but only when the queue reaches it.
     const user = getOutboxUser();
     const offlinePersonalEdit = Boolean(
-      memoName &&
-        !getPendingMemo(memoName) &&
-        user &&
-        getReachability() === "unreachable" &&
-        isMutationOutboxAvailable() &&
-        (!baseMemo || baseMemo.creator === user),
+      memoName && !getPendingMemo(memoName) && shouldRouteMemoMutationOffline(memoName) && canQueueOfflineMemoMutation(user, baseMemo),
     );
     if (user && ((canQueueMemo() && (!memoName || getPendingMemo(memoName))) || offlinePersonalEdit)) {
       const limits = queryClient.getQueryData(userUsageQueryOptions(user).queryKey)?.limits;
@@ -124,15 +124,18 @@ export function useMemoSave({
       dispatch(actions.setAttachmentOrder(renameUploadedKeys(current.attachmentOrder, uploaded)));
     };
 
+    const getConfirmedMemo = (name: string): Memo | undefined =>
+      getServerConfirmedMemo(queryClient, name) ?? (getPendingMutation(name) ? undefined : baseMemo);
+
     const operations: MemoSaveOperations = {
       // The server's current copy, fetched afresh into the detail cache when online,
-      // or read from local caches/replica when offline.
+      // or read from local caches/replica when offline or when a pending mutation overlays it.
       getMemo: async (name) => {
         // A memo still in the outbox is read from there: the server does not have it.
         const pending = getPendingMemo(name);
         if (pending) return pending;
         const local = findMemoRecord(queryClient, name) ?? baseMemo;
-        if (getReachability() === "unreachable" && local) {
+        if (shouldRouteMemoMutationOffline(name) && local) {
           return local;
         }
         try {
@@ -141,7 +144,7 @@ export function useMemoSave({
           if (!memo) throw new ConnectError("memo not found", Code.NotFound);
           return memo;
         } catch (error) {
-          if (local && isTransportFailure(error) && user && isMutationOutboxAvailable() && local.creator === user) {
+          if (local && isTransportFailure(error) && canQueueOfflineMemoMutation(user, local)) {
             return local;
           }
           throw error;
@@ -157,18 +160,19 @@ export function useMemoSave({
         requestOutboxDrain();
         return memo;
       },
-      canQueueOfflineUpdate: (name) => {
-        if (!user || getReachability() !== "unreachable" || !isMutationOutboxAvailable()) return false;
-        const existing = findMemoRecord(queryClient, name) ?? baseMemo;
-        return !existing || existing.creator === user;
-      },
+      canQueueOfflineUpdate: (name) => shouldRouteMemoMutationOffline(name) && canQueueOfflineMemoMutation(user, getConfirmedMemo(name)),
       queueOfflineUpdate: async (update, updateMask, files) => {
         if (!user || !update.name) throw new ConnectError("memo not found", Code.NotFound);
-        const existing = findMemoRecord(queryClient, update.name) ?? baseMemo;
-        await enqueueMemoUpdate(user, update.name, update, updateMask, files);
-        const patched = existing ? (applyPendingMutationToMemo(existing) ?? { ...existing, ...update }) : ({ ...update } as Memo);
-        queryClient.setQueryData(memoKeys.detail(update.name), patched);
-        return patched;
+        // Do not overwrite memoKeys.detail in queryClient/VIEWS_STORE with unconfirmed offline
+        // text; pending mutations are overlaid live so discarding reverts cleanly.
+        return await queueMemoUpdateAndProject({
+          user,
+          memoName: update.name,
+          update,
+          updateMask,
+          confirmed: getConfirmedMemo(update.name),
+          files,
+        });
       },
     };
 

@@ -55,6 +55,10 @@ func (d *DB) DeleteMemoWithPolicy(ctx context.Context, delete *store.DeleteMemoW
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to collect comment memos")
 	}
+	deletedMemos, err := listPostgresDeletedMemoRefs(ctx, tx, deleteIDs)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to list deleted memo refs")
+	}
 	attachments, err := deletePostgresMemoSetTx(ctx, tx, deleteIDs)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to delete memo set")
@@ -62,7 +66,32 @@ func (d *DB) DeleteMemoWithPolicy(ctx context.Context, delete *store.DeleteMemoW
 	if err := tx.Commit(); err != nil {
 		return nil, errors.Wrap(err, "failed to commit memo delete transaction")
 	}
-	return &store.DeleteMemoWithPolicyResult{ActorCanRead: actorCanRead, Attachments: attachments}, nil
+	return &store.DeleteMemoWithPolicyResult{ActorCanRead: actorCanRead, Attachments: attachments, DeletedMemos: deletedMemos}, nil
+}
+
+func listPostgresDeletedMemoRefs(ctx context.Context, tx *sql.Tx, memoIDs []int32) ([]store.DeletedMemoRef, error) {
+	refs := make([]store.DeletedMemoRef, 0, len(memoIDs))
+	for _, batch := range deleteUserBatches(memoIDs, deleteUserBatchSize) {
+		clause, args := deleteUserInClause(1, batch)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, "SELECT uid, creator_id FROM memo WHERE id IN "+clause, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var ref store.DeletedMemoRef
+				if err := rows.Scan(&ref.UID, &ref.CreatorID); err != nil {
+					return err
+				}
+				refs = append(refs, ref)
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
 }
 
 // listPostgresCommentSubtreeMemoIDs returns the target memo plus every memo

@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS memo_change_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memo_change_log_creator_seq ON memo_change_log(creator_id, seq);
+CREATE INDEX IF NOT EXISTS idx_memo_change_log_creator_memo_action_ts ON memo_change_log(creator_id, memo_uid, action, changed_ts);
 
 CREATE TABLE IF NOT EXISTS idempotency_record (
   user_id         INTEGER NOT NULL,

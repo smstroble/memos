@@ -1,8 +1,17 @@
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
-import { getAccessToken, hasStoredToken, isTokenExpired, REQUEST_TOKEN_EXPIRY_BUFFER_MS, setAccessToken } from "./auth-state";
-import { reachabilityFetch } from "./lib/offline/reachability";
+import {
+  getAccessToken,
+  getAccessTokenSubject,
+  getAuthEpoch,
+  hasStoredToken,
+  isPendingAccountSwitch,
+  isTokenExpired,
+  REQUEST_TOKEN_EXPIRY_BUFFER_MS,
+  setAccessToken,
+} from "./auth-state";
+import { reachabilityFetch, withTransportTimeout } from "./lib/offline/reachability";
 import { AIService } from "./types/proto/api/ai_service_pb";
 import { AttachmentService } from "./types/proto/api/attachment_service_pb";
 import { AuthService } from "./types/proto/api/auth_service_pb";
@@ -73,8 +82,14 @@ const refreshTransport = createConnectTransport({
 
 const refreshAuthClient = createClient(AuthService, refreshTransport);
 
+const REFRESH_TIMEOUT_MS = 10_000;
+
 async function doRefreshAccessToken(): Promise<void> {
-  const response = await refreshAuthClient.refreshToken({});
+  const response = await withTransportTimeout(
+    (signal) => refreshAuthClient.refreshToken({}, { signal }),
+    REFRESH_TIMEOUT_MS,
+    "Token refresh timed out",
+  );
 
   if (!response.accessToken) {
     throw new ConnectError("Refresh token response missing access token", Code.Internal);
@@ -88,8 +103,24 @@ async function doRefreshAccessToken(): Promise<void> {
 // This prevents race conditions between useTokenRefreshOnFocus (proactive refresh
 // on tab focus) and the auth interceptor (reactive refresh on 401), which could
 // otherwise send duplicate requests that conflict with server-side token rotation.
-export async function refreshAccessToken(): Promise<void> {
-  return tokenRefreshManager.refresh(doRefreshAccessToken);
+export async function refreshAccessToken(signal?: AbortSignal): Promise<void> {
+  const shared = tokenRefreshManager.refresh(doRefreshAccessToken);
+  if (!signal) {
+    return shared;
+  }
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([shared, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }
 
 // ============================================================================
@@ -123,14 +154,33 @@ async function refreshAndGetAccessToken(): Promise<string> {
   return token;
 }
 
+async function refreshAndGetAccessTokenForSubject(expectedSubject: string | undefined): Promise<string> {
+  const token = await refreshAndGetAccessToken();
+  const nextSubject = getAccessTokenSubject();
+  // Never replay an in-flight RPC initiated by Account A using a refreshed token for Account B
+  // (e.g. if another tab signed in as Account B and replaced the shared HttpOnly refresh cookie).
+  if (expectedSubject && nextSubject && nextSubject !== expectedSubject) {
+    throw new ConnectError("Account changed during token refresh", Code.Aborted);
+  }
+  return token;
+}
+
 export async function getRequestToken(): Promise<string | null> {
   let token = getAccessToken();
+  const expectedSubject = getAccessTokenSubject();
   if (!token) {
     if (!hasStoredToken()) return null;
     try {
-      token = await refreshAndGetAccessToken();
-    } catch {
-      return null;
+      token = await refreshAndGetAccessTokenForSubject(expectedSubject);
+    } catch (error) {
+      if (error instanceof ConnectError && error.code === Code.Unauthenticated) {
+        redirectOnAuthFailure();
+        return null;
+      }
+      // Do not silently downgrade an authenticated session to anonymous on transient
+      // refresh failures (timeout, 5xx, 429) or account switches: anonymous GetMemo/ListMemos
+      // would return NotFound or guest-only data and evict the user's private memos.
+      throw error;
     }
     return token;
   }
@@ -141,9 +191,16 @@ export async function getRequestToken(): Promise<string | null> {
   // guest-scoped data before the reactive 401 refresh path runs.
   if (isTokenExpired(REQUEST_TOKEN_EXPIRY_BUFFER_MS)) {
     try {
-      token = await refreshAndGetAccessToken();
-    } catch {
-      // Keep existing reactive 401 flow as fallback.
+      token = await refreshAndGetAccessTokenForSubject(expectedSubject);
+    } catch (error) {
+      if (error instanceof ConnectError && error.code === Code.Unauthenticated) {
+        redirectOnAuthFailure();
+        return null;
+      }
+      if (error instanceof ConnectError && error.code === Code.Aborted) {
+        throw error;
+      }
+      // Keep existing reactive 401 flow as fallback for non-refusal errors.
       // Protected methods still trigger refresh/redirect in the catch block below.
     }
   }
@@ -155,28 +212,60 @@ export async function getRequestToken(): Promise<string | null> {
 // Authentication Interceptor
 // ============================================================================
 
+const AUTH_BOOTSTRAP_METHODS = new Set([
+  `${AuthService.typeName}/signIn`,
+  `${AuthService.typeName}/signOut`,
+  `${AuthService.typeName}/refreshToken`,
+  `${IdentityProviderService.typeName}/listIdentityProviders`,
+]);
+
 const authInterceptor: Interceptor = (next) => async (req) => {
   const isRetryAttempt = req.header.get(RETRY_HEADER) === RETRY_HEADER_VALUE;
-  const token = await getRequestToken();
+  const isAuthBootstrap = AUTH_BOOTSTRAP_METHODS.has(`${req.service.typeName}/${req.method.name}`);
+  if (!isAuthBootstrap && isPendingAccountSwitch()) {
+    throw new ConnectError("Account changed", Code.Aborted);
+  }
+  const startEpoch = getAuthEpoch();
+  const expectedSubject = isAuthBootstrap ? undefined : getAccessTokenSubject();
+  const token = isAuthBootstrap ? getAccessToken() : await getRequestToken();
+  if (!isAuthBootstrap) {
+    if (isPendingAccountSwitch() || getAuthEpoch() !== startEpoch) {
+      throw new ConnectError("Account changed", Code.Aborted);
+    }
+    const currentSubject = getAccessTokenSubject();
+    if (expectedSubject && currentSubject && currentSubject !== expectedSubject) {
+      throw new ConnectError("Account changed", Code.Aborted);
+    }
+  }
   setAuthorizationHeader(req, token);
 
   try {
-    return await next(req);
+    const response = await next(req);
+    if (!isAuthBootstrap && (isPendingAccountSwitch() || getAuthEpoch() !== startEpoch)) {
+      throw new ConnectError("Account changed", Code.Aborted);
+    }
+    return response;
   } catch (error) {
     if (!shouldHandleUnauthenticatedRetry(error, isRetryAttempt)) {
       throw error;
     }
 
     try {
-      const newToken = await refreshAndGetAccessToken();
+      const newToken = await refreshAndGetAccessTokenForSubject(expectedSubject);
+      if (isPendingAccountSwitch() || getAuthEpoch() !== startEpoch) {
+        throw new ConnectError("Account changed", Code.Aborted);
+      }
       setAuthorizationHeader(req, newToken);
       req.header.set(RETRY_HEADER, RETRY_HEADER_VALUE);
-      return await next(req);
+      const response = await next(req);
+      if (!isAuthBootstrap && (isPendingAccountSwitch() || getAuthEpoch() !== startEpoch)) {
+        throw new ConnectError("Account changed", Code.Aborted);
+      }
+      return response;
     } catch (refreshError) {
       // Only a refusal ends the session: the refresh, or the request repeated with the new
-      // token, was answered Unauthenticated. No answer, a server error, or any other error
-      // of the repeated request says nothing about the session, and signing the user out
-      // for it would discard a session that still works.
+      // token, was answered Unauthenticated. No answer, a server error, an account switch, or
+      // any other error of the repeated request does not call redirectOnAuthFailure().
       if (refreshError instanceof ConnectError && refreshError.code === Code.Unauthenticated) redirectOnAuthFailure();
       throw refreshError;
     }

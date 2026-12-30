@@ -31,24 +31,13 @@ func (s *APIService) CreateMemo(ctx context.Context, request *apipb.CreateMemoRe
 	if user == nil {
 		return nil, status.Errorf(codes.Unauthenticated, "user not authenticated")
 	}
-	idempotencyKey, err := extractIdempotencyKey(ctx)
+	scope, outcome, err := s.beginIdempotency(ctx, user.ID, apipb.MemoService_CreateMemo_FullMethodName, request)
 	if err != nil {
 		return nil, err
 	}
-	var reqHash string
-	if idempotencyKey != "" {
-		reqHash, err = hashProtoRequest(request)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to hash request: %v", err)
-		}
-		var replayed apipb.Memo
-		hit, err := s.replayIdempotency(ctx, user.ID, "/memos.api.MemoService/CreateMemo", idempotencyKey, reqHash, &replayed)
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return &replayed, nil
-		}
+	defer scope.release()
+	if outcome != nil {
+		return s.GetMemo(ctx, &apipb.GetMemoRequest{Name: outcome.MemoName})
 	}
 	if err := s.throttleAndCharge(ratelimit.ScopeWriteUser, userKey(user.ID), 1); err != nil {
 		return nil, err
@@ -64,10 +53,8 @@ func (s *APIService) CreateMemo(ctx context.Context, request *apipb.CreateMemoRe
 		return nil, status.Error(codes.InvalidArgument, "a memo cannot comment on itself")
 	}
 
-	memo, err := s.createMemoWithUID(ctx, user, request.Memo, memoUID)
+	memo, err := s.createMemoWithUID(ctx, user, request.Memo, memoUID, scope)
 	if err == nil {
-		s.recordMemoChange(ctx, user.ID, memoUID, store.MemoChangeActionUpsert)
-		s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/CreateMemo", idempotencyKey, reqHash, memo)
 		return memo, nil
 	}
 	if request.MemoId == "" || status.Code(err) == codes.AlreadyExists {
@@ -86,7 +73,7 @@ func (s *APIService) CreateMemo(ctx context.Context, request *apipb.CreateMemoRe
 	return nil, err
 }
 
-func (s *APIService) createMemoWithUID(ctx context.Context, user *store.User, input *apipb.Memo, memoUID string) (*apipb.Memo, error) {
+func (s *APIService) createMemoWithUID(ctx context.Context, user *store.User, input *apipb.Memo, memoUID string, scope *idempotencyScope) (*apipb.Memo, error) {
 	// A memo that names a parent is a comment on it. The parent is resolved and
 	// authorized before anything is written.
 	var parentMemo *store.Memo
@@ -120,6 +107,15 @@ func (s *APIService) createMemoWithUID(ctx context.Context, user *store.User, in
 	if parentMemo != nil {
 		memo.ParentUID = &parentMemo.UID
 	}
+	// Record change-log entries, persist idempotency outcome, and release the
+	// per-key stripe lock before SSE broadcast, notifications, or webhooks.
+	now := time.Now().Unix()
+	s.recordMemoChangeAt(ctx, user.ID, memo.UID, store.MemoChangeActionUpsert, min(memo.UpdatedTs, now))
+	if parentMemo != nil {
+		s.recordMemoChangeAt(ctx, parentMemo.CreatorID, parentMemo.UID, store.MemoChangeActionUpsert, min(parentMemo.UpdatedTs, now))
+	}
+	scope.saveOutcome(ctx, idempotencyOutcome{MemoName: buildMemoName(memo.UID)})
+	scope.release()
 
 	attachments, err := s.Store.ListAttachments(ctx, &store.FindAttachment{
 		MemoID: &memo.ID,
@@ -395,25 +391,20 @@ func (s *APIService) UpdateMemo(ctx context.Context, request *apipb.UpdateMemoRe
 		return nil, status.Errorf(codes.Unauthenticated, "user not authenticated")
 	}
 
-	idempotencyKey, err := extractIdempotencyKey(ctx)
+	scope, outcome, err := s.beginIdempotency(ctx, user.ID, apipb.MemoService_UpdateMemo_FullMethodName, request)
 	if err != nil {
 		return nil, err
 	}
-	var reqHash string
-	if idempotencyKey != "" {
-		reqHash, err = hashProtoRequest(request)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to hash request: %v", err)
+	defer scope.release()
+	if outcome != nil {
+		if outcome.NameOnly {
+			return &apipb.Memo{Name: outcome.MemoName}, nil
 		}
-		var replayed apipb.Memo
-		hit, err := s.replayIdempotency(ctx, user.ID, "/memos.api.MemoService/UpdateMemo", idempotencyKey, reqHash, &replayed)
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return &replayed, nil
-		}
+		return s.GetMemo(ctx, &apipb.GetMemoRequest{Name: outcome.MemoName})
 	}
+
+	unlockMemo := s.lockMemoWrite(memoUID)
+	defer unlockMemo()
 
 	memo, err := s.Store.GetMemo(ctx, &store.FindMemo{UID: &memoUID})
 	if err != nil {
@@ -434,15 +425,19 @@ func (s *APIService) UpdateMemo(ctx context.Context, request *apipb.UpdateMemoRe
 	if err != nil {
 		return nil, err
 	}
-	// Last-write-wins: if the client carries an offline write timestamp strictly older
-	// than the server memo's current UpdatedTs, keep the newer server state unchanged.
-	if request.ClientWriteTime != nil && memo.UpdatedTs > request.ClientWriteTime.AsTime().Unix() {
-		_, _, currentMsg, err := s.buildUpdatedMemoState(ctx, memo.ID)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to build current memo state")
+	now := time.Now().Unix()
+	var clientPersistTs int64
+	if request.ClientWriteTime != nil {
+		var clientCompareTs int64
+		clientCompareTs, clientPersistTs = effectiveClientWriteTs(request.ClientWriteTime, now)
+		// Last-write-wins: if the client carries an offline write timestamp strictly older
+		// than the server memo's latest write (max of UpdatedTs and memo_change_log changed_ts,
+		// both clamped to server now so legacy or future timestamps cannot write-lock offline
+		// clients), keep the newer server state unchanged. Re-check live read access via GetMemo
+		// and do not persist an idempotency record for no-ops.
+		if s.latestServerWriteTs(ctx, memo, now) > clientCompareTs {
+			return s.GetMemo(ctx, &apipb.GetMemoRequest{Name: buildMemoName(memo.UID)})
 		}
-		s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/UpdateMemo", idempotencyKey, reqHash, currentMsg)
-		return currentMsg, nil
 	}
 	update.Policy = policy
 	nextSpaceID := memo.SpaceID
@@ -525,14 +520,14 @@ func (s *APIService) UpdateMemo(ctx context.Context, request *apipb.UpdateMemoRe
 			createdTs := request.Memo.CreateTime.AsTime().Unix()
 			update.CreatedTs = &createdTs
 		case "update_time":
-			updatedTsSec := time.Now().Unix()
+			updatedTsSec := now
 			if request.Memo.UpdateTime != nil {
 				if !request.Memo.UpdateTime.IsValid() {
 					return nil, status.Errorf(codes.InvalidArgument, "update_time is invalid")
 				}
-				updatedTsSec = request.Memo.UpdateTime.AsTime().Unix()
+				updatedTsSec = min(request.Memo.UpdateTime.AsTime().Unix(), now)
 			} else if request.ClientWriteTime != nil {
-				updatedTsSec = request.ClientWriteTime.AsTime().Unix()
+				updatedTsSec = clientPersistTs
 			}
 			update.UpdatedTs = &updatedTsSec
 		case "display_time":
@@ -552,15 +547,6 @@ func (s *APIService) UpdateMemo(ctx context.Context, request *apipb.UpdateMemoRe
 			update.Payload = nextMemo.Payload
 		default:
 			return nil, status.Errorf(codes.InvalidArgument, "invalid update path: %s", path)
-		}
-	}
-
-	// Ensure offline LWW updates that touch only pinned/state/visibility also advance UpdatedTs
-	// so future LWW comparisons know this write happened at client_write_time.
-	if update.UpdatedTs == nil && request.ClientWriteTime != nil {
-		clientTs := request.ClientWriteTime.AsTime().Unix()
-		if clientTs > memo.UpdatedTs {
-			update.UpdatedTs = &clientTs
 		}
 	}
 
@@ -596,34 +582,53 @@ func (s *APIService) UpdateMemo(ctx context.Context, request *apipb.UpdateMemoRe
 		}
 	}
 
+	var removedAttachments []*store.Attachment
 	if contentUpdated || preparedAttachments != nil || relations != nil {
-		if err := s.applyMemoMutation(ctx, memo, preparedAttachments, update, requiredAttachmentIDs, relations); err != nil {
+		removedAttachments, err = s.applyMemoMutationCommit(ctx, memo, preparedAttachments, update, requiredAttachmentIDs, relations)
+		if err != nil {
 			return nil, err
 		}
 	} else if err = s.Store.UpdateMemo(ctx, update); err != nil {
 		return nil, mapMemoWriteError(err, "failed to update memo")
 	}
 
-	s.recordMemoChange(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionUpsert)
+	changeTs := now
+	if request.ClientWriteTime != nil {
+		changeTs = clientPersistTs
+	}
+	s.recordMemoChangeAt(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionUpsert, changeTs)
+	if update.RowStatus != nil || update.Visibility != nil || update.SpaceID != nil || update.ClearSpace {
+		s.recordParentMemoChange(ctx, memo.ParentUID, "comment update")
+	}
+	// Persist the idempotency outcome and release locks before post-commit notifications,
+	// webhooks, or external attachment storage I/O.
+	delegatedNameOnly := user.ID != memo.CreatorID && endsSpaceAdminReadAccess(update)
+	scope.saveOutcome(ctx, idempotencyOutcome{MemoName: buildMemoName(memo.UID), NameOnly: delegatedNameOnly})
+	unlockMemo()
+	scope.release()
 	if contentUpdated {
 		s.MemoEmbedding.NotifyMemos(memo.ID)
 	}
+	var memoMessage *apipb.Memo
 	if user.ID != memo.CreatorID {
-		resp, err := s.finishDelegatedMemoUpdate(ctx, update, previousContent)
-		if err == nil {
-			s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/UpdateMemo", idempotencyKey, reqHash, resp)
+		memoMessage, err = s.finishDelegatedMemoUpdate(ctx, update, previousContent)
+		if err != nil {
+			return nil, err
 		}
-		return resp, err
+	} else {
+		var commentContext *store.Memo
+		memo, commentContext, memoMessage, err = s.buildUpdatedMemoState(ctx, memo.ID)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to build updated memo state")
+		}
+		if contentUpdated {
+			s.dispatchMemoMentionNotificationsBestEffort(ctx, memo, commentContext, previousContent, user.ID)
+		}
+		s.dispatchMemoUpdatedSideEffects(ctx, memoMessage)
 	}
-	memo, commentContext, memoMessage, err := s.buildUpdatedMemoState(ctx, memo.ID)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to build updated memo state")
+	if err := s.cleanupDeletedAttachmentStorage(ctx, removedAttachments); err != nil {
+		return nil, status.Errorf(codes.Internal, "memo was updated but attachment storage cleanup failed: %v", err)
 	}
-	if contentUpdated {
-		s.dispatchMemoMentionNotificationsBestEffort(ctx, memo, commentContext, previousContent, user.ID)
-	}
-	s.dispatchMemoUpdatedSideEffects(ctx, memoMessage)
-	s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/UpdateMemo", idempotencyKey, reqHash, memoMessage)
 	return memoMessage, nil
 }
 
@@ -644,25 +649,17 @@ func (s *APIService) DeleteMemo(ctx context.Context, request *apipb.DeleteMemoRe
 		return nil, status.Errorf(codes.Unauthenticated, "user not authenticated")
 	}
 
-	idempotencyKey, err := extractIdempotencyKey(ctx)
+	scope, outcome, err := s.beginIdempotency(ctx, user.ID, apipb.MemoService_DeleteMemo_FullMethodName, request)
 	if err != nil {
 		return nil, err
 	}
-	var reqHash string
-	if idempotencyKey != "" {
-		reqHash, err = hashProtoRequest(request)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to hash request: %v", err)
-		}
-		var replayed emptypb.Empty
-		hit, err := s.replayIdempotency(ctx, user.ID, "/memos.api.MemoService/DeleteMemo", idempotencyKey, reqHash, &replayed)
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return &replayed, nil
-		}
+	defer scope.release()
+	if outcome != nil {
+		return &emptypb.Empty{}, nil
 	}
+
+	unlockMemo := s.lockMemoWrite(memoUID)
+	defer unlockMemo()
 
 	memo, err := s.Store.GetMemo(ctx, &store.FindMemo{
 		UID: &memoUID,
@@ -672,9 +669,7 @@ func (s *APIService) DeleteMemo(ctx context.Context, request *apipb.DeleteMemoRe
 	}
 	if memo == nil {
 		if request.AllowMissing {
-			resp := &emptypb.Empty{}
-			s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/DeleteMemo", idempotencyKey, reqHash, resp)
-			return resp, nil
+			return &emptypb.Empty{}, nil
 		}
 		return nil, status.Errorf(codes.NotFound, "memo not found")
 	}
@@ -683,17 +678,18 @@ func (s *APIService) DeleteMemo(ctx context.Context, request *apipb.DeleteMemoRe
 	if err != nil {
 		return nil, err
 	}
-	// Last-write-wins: if the memo was updated after the client authored this delete, keep the newer edit.
-	if request.ClientWriteTime != nil && memo.UpdatedTs > request.ClientWriteTime.AsTime().Unix() {
-		resp := &emptypb.Empty{}
-		s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/DeleteMemo", idempotencyKey, reqHash, resp)
-		return resp, nil
+	// Last-write-wins: if the memo was updated after the client authored this delete,
+	// keep the newer edit and emit an UPSERT + SSE broadcast so all clients (including
+	// sibling tabs and replicas) restore the surviving memo immediately.
+	if request.ClientWriteTime != nil {
+		now := time.Now().Unix()
+		clientCompareTs, _ := effectiveClientWriteTs(request.ClientWriteTime, now)
+		if serverWriteTs := s.latestServerWriteTs(ctx, memo, now); serverWriteTs > clientCompareTs {
+			s.recordMemoChangeAt(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionUpsert, serverWriteTs)
+			s.SSEHub.publishMemoChanged()
+			return &emptypb.Empty{}, nil
+		}
 	}
-	// Capture direct comments before deletion so change log tombstones cover them too.
-	comments, _ := s.Store.ListMemos(ctx, &store.FindMemo{
-		CommentContextMemoID: &memo.ID,
-		ExcludeContent:       true,
-	})
 	// Only send the creator a projection they could read before deletion.
 	deletedMemoMessage, err := s.getMemoAsCreator(ctx, memo.CreatorID, request.Name)
 	if err != nil {
@@ -715,10 +711,20 @@ func (s *APIService) DeleteMemo(ctx context.Context, request *apipb.DeleteMemoRe
 		return nil, status.Error(codes.Internal, "memo was deleted without authorization state")
 	}
 
-	s.recordMemoChange(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionDelete)
-	for _, comment := range comments {
-		s.recordMemoChange(ctx, comment.CreatorID, comment.UID, store.MemoChangeActionDelete)
+	if len(deleteResult.DeletedMemos) > 0 {
+		for _, deleted := range deleteResult.DeletedMemos {
+			s.recordMemoChange(ctx, deleted.CreatorID, deleted.UID, store.MemoChangeActionDelete)
+		}
+	} else {
+		s.recordMemoChange(ctx, memo.CreatorID, memo.UID, store.MemoChangeActionDelete)
 	}
+	s.recordParentMemoChange(ctx, memo.ParentUID, "comment delete")
+	// Persist the idempotency outcome and release locks before external webhook or
+	// attachment storage I/O so slow storage cleanup neither holds locks nor allows
+	// a retry to miss the already-committed delete.
+	scope.saveOutcome(ctx, idempotencyOutcome{})
+	unlockMemo()
+	scope.release()
 	s.SSEHub.publishMemoChanged()
 	if deletedMemoMessage != nil && deleteResult.ActorCanRead {
 		if err := s.DispatchMemoDeletedWebhook(ctx, deletedMemoMessage); err != nil {
@@ -729,9 +735,7 @@ func (s *APIService) DeleteMemo(ctx context.Context, request *apipb.DeleteMemoRe
 		return nil, status.Errorf(codes.Internal, "memo was deleted but attachment storage cleanup failed: %v", err)
 	}
 
-	resp := &emptypb.Empty{}
-	s.saveIdempotency(ctx, user.ID, "/memos.api.MemoService/DeleteMemo", idempotencyKey, reqHash, resp)
-	return resp, nil
+	return &emptypb.Empty{}, nil
 }
 
 // DispatchMemoCreatedWebhook dispatches webhook when memo is created.

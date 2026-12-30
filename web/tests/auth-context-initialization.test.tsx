@@ -17,15 +17,23 @@ const clients = vi.hoisted(() => ({
 vi.mock("@/auth-state", () => ({
   clearAccessToken: vi.fn(),
   getAccessToken: () => (authState.hasToken ? "token" : undefined),
+  getAccessTokenSubject: vi.fn(() => (authState.hasToken || authState.hasStored ? "1" : undefined)),
   hasStoredToken: () => authState.hasToken || authState.hasStored,
+  subscribeAccessTokenChange: vi.fn(() => () => undefined),
 }));
 
 const readingCopy = vi.hoisted(() => ({
   loadSnapshot: vi.fn(),
+  getStoredAccountOwner: vi.fn(async () => undefined),
   saveSnapshot: vi.fn(),
   updateSnapshotTags: vi.fn(),
   clearReadingCopy: vi.fn(),
   setReadingCopyUser: vi.fn(),
+  getReadingCopyClearings: vi.fn(() => 0),
+  isReadingCopyEnabled: vi.fn(() => false),
+  isReadingCopyWritable: vi.fn(() => false),
+  subscribeReadingCopyCleared: vi.fn(() => () => undefined),
+  waitForReadingCopyReady: vi.fn(async () => true),
 }));
 
 vi.mock("@/lib/offline/reading-copy", () => readingCopy);
@@ -174,7 +182,7 @@ describe("AuthProvider initialization", () => {
     clients.getCurrentUser.mockRejectedValue(new TransportError(new TypeError("Failed to fetch")));
     readingCopy.loadSnapshot.mockResolvedValue({
       user: "users/alice",
-      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined },
+      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined, tokenSubject: "1" },
     });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 
@@ -186,8 +194,8 @@ describe("AuthProvider initialization", () => {
     expect(screen.getByTestId("initialized")).toHaveTextContent("yes");
     expect(screen.getByTestId("unreachable")).toHaveTextContent("no");
     expect(clearAccessToken).not.toHaveBeenCalled();
-    // Known before any view mounts, so views find their last data.
-    expect(readingCopy.setReadingCopyUser).toHaveBeenCalledWith("users/alice");
+    // Known before any view mounts, so views find their last data while writes stay gated until verified.
+    expect(readingCopy.setReadingCopyUser).toHaveBeenCalledWith("users/alice", { readOnly: true });
   });
 
   it("keeps a copy of the account after a successful start, without the webhook settings", async () => {
@@ -273,7 +281,7 @@ describe("AuthProvider initialization", () => {
   it("applies the saved tags after offline startup and ignores a late settings read", async () => {
     authState.hasToken = true;
     clients.getCurrentUser.mockRejectedValue(new TransportError(new TypeError("offline")));
-    readingCopy.loadSnapshot.mockResolvedValue({ user: "users/alice", value: { currentUser: { name: "users/alice" } } });
+    readingCopy.loadSnapshot.mockResolvedValue({ user: "users/alice", value: { currentUser: { name: "users/alice" }, tokenSubject: "1" } });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const { result } = renderHook(useAuth, { wrapper });
     await act(() => result.current.initialize());
@@ -338,7 +346,7 @@ describe("AuthProvider initialization", () => {
     clients.getCurrentUser.mockRejectedValue(new ConnectError("database is locked", Code.Internal));
     readingCopy.loadSnapshot.mockResolvedValue({
       user: "users/alice",
-      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined },
+      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined, tokenSubject: "1" },
     });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 
@@ -372,7 +380,7 @@ describe("AuthProvider initialization", () => {
     clients.listUserSettings.mockRejectedValue(new TransportError(new TypeError("Failed to fetch")));
     readingCopy.loadSnapshot.mockResolvedValue({
       user: "users/alice",
-      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined },
+      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined, tokenSubject: "1" },
     });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 
@@ -500,6 +508,7 @@ describe("AuthProvider initialization", () => {
       value: {
         currentUser: { name: "users/alice", username: "alice" },
         userGeneralSetting: { locale: "en" },
+        tokenSubject: "1",
       },
     });
 
@@ -530,7 +539,7 @@ describe("AuthProvider initialization", () => {
     clients.getCurrentUser.mockReturnValueOnce(pendingUser.promise);
     readingCopy.loadSnapshot.mockResolvedValue({
       user: "users/alice",
-      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined },
+      value: { currentUser: { name: "users/alice", username: "alice" }, userGeneralSetting: undefined, tokenSubject: "1" },
     });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 

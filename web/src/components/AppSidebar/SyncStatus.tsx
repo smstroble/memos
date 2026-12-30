@@ -7,12 +7,15 @@ import OutboxDiscardDialog from "@/components/OutboxDiscardDialog";
 import RelativeTime from "@/components/RelativeTime";
 import { useAppSidebar } from "@/contexts/AppSidebarContext";
 import { useUpdateReady } from "@/hooks/useAppUpdate";
+import { useReplicaMemo } from "@/hooks/useLocalQuery";
 import { type SyncStatus as Status, useOutboxActions, useSyncStatus } from "@/hooks/useOutbox";
 import i18n from "@/i18n";
+import type { MutationOutboxRecord } from "@/lib/offline/mutation-outbox";
 import type { OutboxItem } from "@/lib/offline/outbox";
 import { canRetryUnchanged, syncFailureSentence } from "@/lib/offline/outbox-drain";
 import { applyUpdate } from "@/lib/offline/register-sw";
 import { cn } from "@/lib/utils";
+import type { Memo } from "@/types/proto/api/memo_service_pb";
 import { useTranslate } from "@/utils/i18n";
 import { SIDEBAR_ROW_CLASSES, SIDEBAR_ROW_ICON_CLASSES, SIDEBAR_ROW_SLOT_CLASSES, sidebarRowStateClasses } from "./SidebarRow";
 import { measureSidebarPanelWidth } from "./sidebar-layout";
@@ -24,13 +27,13 @@ import { measureSidebarPanelWidth } from "./sidebar-layout";
 const STALE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 
 /** The first line of a memo, or its first file's name, to tell waiting memos apart in a list. */
-const excerptOf = (item: OutboxItem) =>
-  item.memo.content
+const memoExcerpt = (memo: Memo | undefined, fallback = "") =>
+  memo?.content
     .split("\n")
     .find((line) => line.trim().length > 0)
     ?.trim() ||
-  item.memo.attachments[0]?.filename ||
-  "";
+  memo?.attachments[0]?.filename ||
+  fallback;
 
 /** What the status says, in the words every surface shares. */
 function useStatusWords(status: Status) {
@@ -51,6 +54,62 @@ interface ListProps {
   onNavigate: () => void;
 }
 
+interface SyncRowViewProps {
+  to: string;
+  memo: Memo | undefined;
+  title: string;
+  failed: boolean;
+  failureMessage: string | undefined;
+  timestampMs: number;
+  canRetry: boolean;
+  onNavigate: () => void;
+  onRetry: () => void;
+  onDiscard: () => void;
+}
+
+/** Shared row layout for a queued/rejected create or edit/delete in the sync popover. */
+const SyncRowView = ({
+  to,
+  memo,
+  title,
+  failed,
+  failureMessage,
+  timestampMs,
+  canRetry,
+  onNavigate,
+  onRetry,
+  onDiscard,
+}: SyncRowViewProps) => {
+  const t = useTranslate();
+  const stale = Date.now() - timestampMs > STALE_AFTER_MS;
+
+  return (
+    <li className="flex items-center gap-1 border-t border-mu-line/70 py-1.5 first:border-t-0">
+      <Link
+        to={to}
+        onClick={onNavigate}
+        className="flex min-w-0 flex-1 flex-col rounded-mu-sm border border-transparent mu-focus focus-visible:border-mu-focus"
+      >
+        <span className="truncate mu-body text-mu-text">{memo ? <MemoSnippet memo={memo}>{title}</MemoSnippet> : title}</span>
+        {failed ? (
+          // The reason is the point of the row, so it wraps and is never cut off.
+          <span className="mu-caption text-mu-danger">{failureMessage}</span>
+        ) : (
+          <span className="truncate mu-caption text-mu-text-secondary">
+            {stale ? (
+              t("offline.waiting-since", { date: new Date(timestampMs).toLocaleDateString(i18n.language) })
+            ) : (
+              <RelativeTime date={new Date(timestampMs)} />
+            )}
+          </span>
+        )}
+      </Link>
+      {failed && canRetry && <Button variant="ghost" size="sm" icon={<RotateCwIcon />} aria-label={t("common.retry")} onClick={onRetry} />}
+      <Button variant="ghost" size="sm" icon={<Trash2Icon />} aria-label={t("offline.discard")} onClick={onDiscard} />
+    </li>
+  );
+};
+
 interface RowProps {
   item: OutboxItem;
   onNavigate: () => void;
@@ -62,43 +121,43 @@ const SyncRow = ({ item, onNavigate, onDiscard }: RowProps) => {
   const t = useTranslate();
   const { retry } = useOutboxActions();
   const failed = item.record.state === "rejected";
-  const stale = Date.now() - item.record.createdAt > STALE_AFTER_MS;
 
   return (
-    <li className="flex items-center gap-1 border-t border-mu-line/70 py-1.5 first:border-t-0">
-      {/* A comment is read on the memo it is on; a memo has its own page even before it syncs. */}
-      <Link
-        to={`/${item.memo.parent || item.memo.name}`}
-        onClick={onNavigate}
-        className="flex min-w-0 flex-1 flex-col rounded-mu-sm border border-transparent mu-focus focus-visible:border-mu-focus"
-      >
-        <span className="truncate mu-body text-mu-text">
-          <MemoSnippet memo={item.memo}>{excerptOf(item)}</MemoSnippet>
-        </span>
-        {failed ? (
-          // The reason is the point of the row, so it wraps and is never cut off.
-          <span className="mu-caption text-mu-danger">{syncFailureSentence(item, t("offline.sync-failed-unknown"))}</span>
-        ) : (
-          <span className="truncate mu-caption text-mu-text-secondary">
-            {stale ? (
-              t("offline.waiting-since", { date: new Date(item.record.createdAt).toLocaleDateString(i18n.language) })
-            ) : (
-              <RelativeTime date={new Date(item.record.createdAt)} />
-            )}
-          </span>
-        )}
-      </Link>
-      {failed && canRetryUnchanged(item.record.lastError) && (
-        <Button
-          variant="ghost"
-          size="sm"
-          icon={<RotateCwIcon />}
-          aria-label={t("common.retry")}
-          onClick={() => void retry(item.record.id)}
-        />
-      )}
-      <Button variant="ghost" size="sm" icon={<Trash2Icon />} aria-label={t("offline.discard")} onClick={() => onDiscard(item.record.id)} />
-    </li>
+    <SyncRowView
+      to={`/${item.memo.parent || item.memo.name}`}
+      memo={item.memo}
+      title={memoExcerpt(item.memo)}
+      failed={failed}
+      failureMessage={failed ? syncFailureSentence(item, t("offline.sync-failed-unknown")) : undefined}
+      timestampMs={item.record.createdAt}
+      canRetry={canRetryUnchanged(item.record.lastError)}
+      onNavigate={onNavigate}
+      onRetry={() => void retry(item.record.id)}
+      onDiscard={() => onDiscard(item.record.id)}
+    />
+  );
+};
+
+/** One queued or rejected edit/delete on an existing memo. */
+const MutationSyncRow = ({ record, onNavigate }: { record: MutationOutboxRecord; onNavigate: () => void }) => {
+  const t = useTranslate();
+  const { retryMutation, discardMutation } = useOutboxActions();
+  const memo = useReplicaMemo(record.memoName);
+  const failed = record.state === "rejected";
+
+  return (
+    <SyncRowView
+      to={`/${memo?.parent || record.memoName}`}
+      memo={memo}
+      title={memoExcerpt(memo, record.memoName)}
+      failed={failed}
+      failureMessage={failed ? syncFailureSentence(record, t("offline.sync-failed-unknown")) : undefined}
+      timestampMs={record.createdAt ?? record.clientWriteTime}
+      canRetry={canRetryUnchanged(record.lastError)}
+      onNavigate={onNavigate}
+      onRetry={() => void retryMutation(record.memoName)}
+      onDiscard={() => void discardMutation(record.memoName)}
+    />
   );
 };
 
@@ -112,34 +171,41 @@ const SyncList = ({ status, onNavigate }: ListProps) => {
   const { syncNow } = useOutboxActions();
   const [discarding, setDiscarding] = useState<string>();
   const offline = status.kind === "offline";
-  const failed = status.items.filter((item) => item.record.state === "rejected");
-  const waiting = status.items.filter((item) => item.record.state !== "rejected");
-  const rows = (items: OutboxItem[]) => (
+  const failedItems = status.items.filter((item) => item.record.state === "rejected");
+  const waitingItems = status.items.filter((item) => item.record.state !== "rejected");
+  const failedMutations = status.mutations.filter((m) => m.state === "rejected");
+  const waitingMutations = status.mutations.filter((m) => m.state !== "rejected");
+  const hasFailed = failedItems.length > 0 || failedMutations.length > 0;
+  const hasWaiting = waitingItems.length > 0 || waitingMutations.length > 0;
+  const rows = (items: OutboxItem[], mutations: MutationOutboxRecord[]) => (
     <ul className="flex flex-col">
       {items.map((item) => (
         <SyncRow key={item.record.id} item={item} onNavigate={onNavigate} onDiscard={setDiscarding} />
+      ))}
+      {mutations.map((record) => (
+        <MutationSyncRow key={record.memoName} record={record} onNavigate={onNavigate} />
       ))}
     </ul>
   );
 
   return (
     <>
-      {failed.length > 0 && (
+      {hasFailed && (
         <>
           <Popover.Title>{t("offline.sync-failed")}</Popover.Title>
-          {rows(failed)}
+          {rows(failedItems, failedMutations)}
         </>
       )}
-      {waiting.length > 0 && (
+      {hasWaiting && (
         <>
-          {failed.length > 0 ? (
+          {hasFailed ? (
             // The popup is named by its first heading; this one only starts the second group.
             <h2 className={cn(popoverClasses().title, "mt-1 border-t border-mu-line/70")}>{t("offline.waiting-title")}</h2>
           ) : (
             <Popover.Title>{t("offline.waiting-title")}</Popover.Title>
           )}
           {offline && <Popover.Description>{t("offline.waiting-description")}</Popover.Description>}
-          {rows(waiting)}
+          {rows(waitingItems, waitingMutations)}
           {/* Offline there is nothing to press: the memos sync by themselves when the server answers. */}
           {!offline && (
             <div className="flex justify-end">
@@ -160,7 +226,7 @@ const SyncList = ({ status, onNavigate }: ListProps) => {
  * that, a list left open as its last memo synced would open by itself for the next one.
  */
 function useListBehind(status: Status, setOpen: (open: boolean) => void): boolean {
-  const hasList = status.items.length > 0;
+  const hasList = status.items.length > 0 || status.mutations.length > 0;
   useEffect(() => {
     if (!hasList) setOpen(false);
   }, [hasList, setOpen]);

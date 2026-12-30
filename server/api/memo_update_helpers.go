@@ -114,12 +114,19 @@ func (s *APIService) finishDelegatedMemoUpdate(ctx context.Context, update *stor
 		slog.Warn("Failed to dispatch memo updated webhook", slog.Any("err", err))
 	}
 	// A successful archive or private transition ends the Space admin's read access.
-	archiving := update.RowStatus != nil && *update.RowStatus == store.Archived
-	makingPrivate := update.Visibility != nil && *update.Visibility == store.Private
-	if update.Policy.SpaceAdminSpaceID != nil && (archiving || makingPrivate) {
+	if endsSpaceAdminReadAccess(update) {
 		return &apipb.Memo{Name: name}, nil
 	}
 	return s.GetMemo(ctx, &apipb.GetMemoRequest{Name: name})
+}
+
+func endsSpaceAdminReadAccess(update *store.UpdateMemo) bool {
+	if update.Policy == nil || update.Policy.SpaceAdminSpaceID == nil {
+		return false
+	}
+	archiving := update.RowStatus != nil && *update.RowStatus == store.Archived
+	makingPrivate := update.Visibility != nil && *update.Visibility == store.Private
+	return archiving || makingPrivate
 }
 
 func (s *APIService) dispatchMemoUpdatedSideEffects(

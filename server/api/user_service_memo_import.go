@@ -194,11 +194,17 @@ func (s *APIService) ImportMemoExport(ctx context.Context, user *store.User, arc
 	// memos were written rather than left to find them, also when the import
 	// stops early.
 	defer func() {
+		logCtx := context.WithoutCancel(ctx)
 		writtenIDs := make([]int32, 0, len(importer.written))
+		now := time.Now().Unix()
 		for _, written := range importer.written {
 			writtenIDs = append(writtenIDs, written.memo.ID)
+			s.recordMemoChangeAt(logCtx, written.memo.CreatorID, written.memo.UID, store.MemoChangeActionUpsert, min(written.memo.UpdatedTs, now))
 		}
 		s.MemoEmbedding.NotifyMemos(writtenIDs...)
+		if len(importer.written) > 0 {
+			s.SSEHub.publishMemoChanged()
+		}
 	}()
 	for _, record := range archive.Memos {
 		if err := ctx.Err(); err != nil {
@@ -220,9 +226,6 @@ func (s *APIService) ImportMemoExport(ctx context.Context, user *store.User, arc
 		if err := importer.applyRelations(written); err != nil {
 			importer.warn(written.record.UID, "relations were not applied: "+err.Error())
 		}
-	}
-	if importer.report.Created > 0 || importer.report.Updated > 0 {
-		s.SSEHub.publishMemoChanged()
 	}
 	return importer.report, nil
 }

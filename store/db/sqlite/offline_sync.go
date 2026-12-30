@@ -17,7 +17,7 @@ func (d *DB) AppendMemoChangeLog(ctx context.Context, entry *store.MemoChangeLog
 	}
 	err := d.db.QueryRowContext(
 		ctx,
-		"INSERT INTO `memo_change_log` (`memo_uid`, `creator_id`, `action`, `changed_ts`) VALUES (?, ?, ?, ?) RETURNING `seq`, `changed_ts`",
+		"INSERT INTO memo_change_log (memo_uid, creator_id, action, changed_ts) VALUES (?, ?, ?, ?) RETURNING seq, changed_ts",
 		entry.MemoUID, entry.CreatorID, string(entry.Action), changedTs,
 	).Scan(&entry.Seq, &entry.ChangedTs)
 	if err != nil {
@@ -27,7 +27,7 @@ func (d *DB) AppendMemoChangeLog(ctx context.Context, entry *store.MemoChangeLog
 }
 
 func (d *DB) ListMemoChangeLogs(ctx context.Context, find *store.FindMemoChangeLog) ([]*store.MemoChangeLog, error) {
-	query := "SELECT `seq`, `memo_uid`, `creator_id`, `action`, `changed_ts` FROM `memo_change_log` WHERE `creator_id` = ? AND `seq` > ? ORDER BY `seq` ASC"
+	query := "SELECT seq, memo_uid, creator_id, action, changed_ts FROM memo_change_log WHERE creator_id = ? AND seq > ? ORDER BY seq ASC"
 	args := []any{find.CreatorID, find.SinceSeq}
 	if find.Limit > 0 {
 		query += " LIMIT ?"
@@ -55,27 +55,69 @@ func (d *DB) ListMemoChangeLogs(ctx context.Context, find *store.FindMemoChangeL
 	return list, nil
 }
 
-func (d *DB) GetLatestMemoChangeSeq(ctx context.Context, creatorID int32) (int64, error) {
-	var seq sql.NullInt64
+func (d *DB) GetMemoChangeSeqBounds(ctx context.Context, creatorID int32) (int64, int64, error) {
+	var minSeq, maxSeq sql.NullInt64
 	err := d.db.QueryRowContext(
 		ctx,
-		"SELECT MAX(`seq`) FROM `memo_change_log` WHERE `creator_id` = ?",
+		"SELECT MIN(seq), MAX(seq) FROM memo_change_log WHERE creator_id = ?",
 		creatorID,
-	).Scan(&seq)
+	).Scan(&minSeq, &maxSeq)
 	if err != nil {
-		return 0, errors.Wrap(err, "failed to get latest memo change seq")
+		return 0, 0, errors.Wrap(err, "failed to get memo change seq bounds")
 	}
-	if !seq.Valid {
+	if !minSeq.Valid || !maxSeq.Valid {
+		return 0, 0, nil
+	}
+	return minSeq.Int64, maxSeq.Int64, nil
+}
+
+func (d *DB) GetLatestMemoChangeTs(ctx context.Context, creatorID int32, memoUID string) (int64, error) {
+	var maxTs sql.NullInt64
+	err := d.db.QueryRowContext(
+		ctx,
+		"SELECT MAX(changed_ts) FROM memo_change_log WHERE creator_id = ? AND memo_uid = ? AND action = ?",
+		creatorID, memoUID, string(store.MemoChangeActionUpsert),
+	).Scan(&maxTs)
+	if err != nil {
+		return 0, errors.Wrap(err, "failed to get latest memo change ts")
+	}
+	if !maxTs.Valid {
 		return 0, nil
 	}
-	return seq.Int64, nil
+	return maxTs.Int64, nil
+}
+
+func (d *DB) PruneMemoChangeLogs(ctx context.Context, creatorID int32, keepCount int) error {
+	if keepCount <= 0 {
+		return nil
+	}
+	var cutoff sql.NullInt64
+	err := d.db.QueryRowContext(
+		ctx,
+		"SELECT seq FROM memo_change_log WHERE creator_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+		creatorID, keepCount-1,
+	).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) || !cutoff.Valid {
+		return nil
+	}
+	if err != nil {
+		return errors.Wrap(err, "failed to compute memo change log prune cutoff")
+	}
+	if _, err := d.db.ExecContext(
+		ctx,
+		"DELETE FROM memo_change_log WHERE creator_id = ? AND seq < ?",
+		creatorID, cutoff.Int64,
+	); err != nil {
+		return errors.Wrap(err, "failed to prune memo change logs")
+	}
+	return nil
 }
 
 func (d *DB) GetIdempotencyRecord(ctx context.Context, userID int32, method, key string) (*store.IdempotencyRecord, error) {
 	var rec store.IdempotencyRecord
 	err := d.db.QueryRowContext(
 		ctx,
-		"SELECT `user_id`, `method`, `idempotency_key`, `request_hash`, `response_bytes`, `created_ts`, `expires_ts` FROM `idempotency_record` WHERE `user_id` = ? AND `method` = ? AND `idempotency_key` = ?",
+		"SELECT user_id, method, idempotency_key, request_hash, response_bytes, created_ts, expires_ts FROM idempotency_record WHERE user_id = ? AND method = ? AND idempotency_key = ?",
 		userID, method, key,
 	).Scan(&rec.UserID, &rec.Method, &rec.IdempotencyKey, &rec.RequestHash, &rec.ResponseBytes, &rec.CreatedTs, &rec.ExpiresTs)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -110,7 +152,7 @@ func (d *DB) UpsertIdempotencyRecord(ctx context.Context, record *store.Idempote
 }
 
 func (d *DB) DeleteExpiredIdempotencyRecords(ctx context.Context, beforeTs int64) error {
-	if _, err := d.db.ExecContext(ctx, "DELETE FROM `idempotency_record` WHERE `expires_ts` < ?", beforeTs); err != nil {
+	if _, err := d.db.ExecContext(ctx, "DELETE FROM idempotency_record WHERE expires_ts < ?", beforeTs); err != nil {
 		return errors.Wrap(err, "failed to delete expired idempotency records")
 	}
 	return nil

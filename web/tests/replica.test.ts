@@ -12,6 +12,7 @@ import {
 } from "@/lib/offline/mutation-outbox";
 import { enqueueMemo, loadOutbox, resetOutboxForTests, setOutboxUser } from "@/lib/offline/outbox";
 import { reportReachable, reportUnreachable } from "@/lib/offline/reachability";
+import { resetReadingCopyForTests, setReadingCopyUser } from "@/lib/offline/reading-copy";
 import {
   clearReplica,
   getReplicaMemo,
@@ -20,6 +21,7 @@ import {
   loadReplica,
   resetReplicaForTests,
   syncReplica,
+  upsertReplicaMemos,
 } from "@/lib/offline/replica";
 import { State } from "@/types/proto/api/common_pb";
 import { CreateMemoRequestSchema, MemoSchema, Visibility } from "@/types/proto/api/memo_service_pb";
@@ -50,6 +52,7 @@ describe("replica", () => {
     vi.stubGlobal("indexedDB", new IDBFactory());
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
     closeOfflineDatabaseForTests();
+    resetReadingCopyForTests();
     resetReplicaForTests();
     resetOutboxForTests();
     resetMutationOutboxForTests();
@@ -58,6 +61,7 @@ describe("replica", () => {
     reportReachable();
     await loadOutbox();
     await loadMutationOutbox();
+    setReadingCopyUser("users/alice");
     setOutboxUser("users/alice");
     setMutationOutboxUser("users/alice");
   });
@@ -136,5 +140,124 @@ describe("replica", () => {
 
     await clearReplica();
     expect(isReplicaReady("users/alice")).toBe(false);
+  });
+
+  it("clears in-memory replica when clearReadingCopy runs and coalesces concurrent syncReplica calls", async () => {
+    const { clearReadingCopy } = await import("@/lib/offline/reading-copy");
+    const m1 = makeMemo("memos/1", "First");
+    const m2 = makeMemo("memos/2", "Second");
+
+    listMemoChangesMock
+      .mockResolvedValueOnce({ nextSeq: 1n, memos: [], deletedMemoNames: [], hasMore: false, resetRequired: false })
+      .mockResolvedValueOnce({ nextSeq: 1n, memos: [], deletedMemoNames: [], hasMore: false, resetRequired: false });
+    listMemosMock.mockResolvedValueOnce({ memos: [m1], nextPageToken: "" }).mockResolvedValueOnce({ memos: [], nextPageToken: "" });
+
+    await syncReplica("users/alice");
+    expect(isReplicaReady("users/alice")).toBe(true);
+
+    // clearReadingCopy must immediately reset in-memory replica too.
+    await clearReadingCopy();
+    expect(isReplicaReady("users/alice")).toBe(false);
+    expect(getReplicaMemos()).toHaveLength(0);
+
+    // Concurrent syncReplica calls coalesce so a second trigger runs after the first completes.
+    let resolveFirst: ((val: unknown) => void) | undefined;
+    listMemoChangesMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ nextSeq: 2n, memos: [], deletedMemoNames: [], hasMore: false, resetRequired: false })
+      .mockResolvedValueOnce({ nextSeq: 3n, memos: [m2], deletedMemoNames: [], hasMore: false, resetRequired: false });
+    listMemosMock.mockResolvedValueOnce({ memos: [m1], nextPageToken: "" }).mockResolvedValueOnce({ memos: [], nextPageToken: "" });
+
+    const firstSync = syncReplica("users/alice");
+    const secondSync = syncReplica("users/alice");
+    await vi.waitFor(() => expect(resolveFirst).toBeDefined());
+    resolveFirst?.({ nextSeq: 2n, memos: [], deletedMemoNames: [], hasMore: false, resetRequired: false });
+    await Promise.all([firstSync, secondSync]);
+
+    expect(getReplicaMemo("memos/1")?.content).toBe("First");
+    expect(getReplicaMemo("memos/2")?.content).toBe("Second");
+  });
+
+  it("blocks replica writes during read-only snapshot boot and preserves lastSeq if delta transaction fails", async () => {
+    const m1 = makeMemo("memos/1", "Seeded");
+    listMemoChangesMock
+      .mockResolvedValueOnce({ nextSeq: 10n, memos: [], deletedMemoNames: [], hasMore: false, resetRequired: false })
+      .mockResolvedValueOnce({ nextSeq: 10n, memos: [], deletedMemoNames: [], hasMore: false, resetRequired: false });
+    listMemosMock.mockResolvedValueOnce({ memos: [m1], nextPageToken: "" }).mockResolvedValueOnce({ memos: [], nextPageToken: "" });
+
+    await syncReplica("users/alice");
+    expect(getReplicaMemo("memos/1")?.content).toBe("Seeded");
+
+    // During read-only cold boot, reads work but upsertReplicaMemos and syncReplica must not write.
+    setReadingCopyUser("users/alice", { readOnly: true });
+    await upsertReplicaMemos("users/alice", [makeMemo("memos/blocked", "Should not persist")]);
+    expect(getReplicaMemo("memos/blocked")).toBeUndefined();
+
+    // Restore verified write mode and simulate an IndexedDB failure during delta apply.
+    setReadingCopyUser("users/alice", { readOnly: false });
+    const dbMod = await import("@/lib/offline/db");
+    const txSpy = vi.spyOn(dbMod, "withTransaction").mockRejectedValueOnce(new DOMException("Quota exceeded", "QuotaExceededError"));
+    listMemoChangesMock.mockResolvedValueOnce({
+      nextSeq: 20n,
+      memos: [makeMemo("memos/2", "Missed on quota error")],
+      deletedMemoNames: [],
+      hasMore: false,
+      resetRequired: false,
+    });
+
+    await syncReplica("users/alice");
+    txSpy.mockRestore();
+
+    // Memo was not applied in memory and lastSeq must still be 10 so the next sync retries from 10.
+    expect(getReplicaMemo("memos/2")).toBeUndefined();
+    listMemoChangesMock.mockResolvedValueOnce({
+      nextSeq: 20n,
+      memos: [makeMemo("memos/2", "Applied on retry")],
+      deletedMemoNames: [],
+      hasMore: false,
+      resetRequired: false,
+    });
+    await syncReplica("users/alice");
+    expect(listMemoChangesMock).toHaveBeenLastCalledWith(
+      { sinceSeq: 10n, pageSize: 200 },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(getReplicaMemo("memos/2")?.content).toBe("Applied on retry");
+  });
+
+  it("does not report replica ready from partial upserts before bootstrap completes", async () => {
+    await loadReplica("users/alice");
+    await upsertReplicaMemos("users/alice", [makeMemo("memos/partial", "Single memo")]);
+    expect(isReplicaReady("users/alice")).toBe(false);
+    expect(getReplicaMemo("memos/partial")?.content).toBe("Single memo");
+  });
+
+  it("does not block local replica upserts behind a stalled syncReplica RPC and aborts sync on account switch", async () => {
+    await loadReplica("users/alice");
+    let capturedSignal: AbortSignal | undefined;
+    listMemoChangesMock.mockImplementationOnce(
+      (_req: unknown, opts?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = opts?.signal;
+          opts?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        }),
+    );
+
+    const stalledSync = syncReplica("users/alice");
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+
+    // Local upsert must complete immediately without waiting for the stalled network RPC.
+    await upsertReplicaMemos("users/alice", [makeMemo("memos/fast", "Local write while syncing")]);
+    expect(getReplicaMemo("memos/fast")?.content).toBe("Local write while syncing");
+
+    // Switching accounts must abort the stalled sync RPC immediately and settle stalledSync.
+    await loadReplica("users/bob");
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(await stalledSync).toBe(false);
   });
 });

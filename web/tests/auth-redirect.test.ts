@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/auth-state", () => ({
   clearAccessToken: vi.fn(),
+  hasStoredToken: vi.fn(() => false),
 }));
 
-import { clearAccessToken } from "@/auth-state";
+import { clearAccessToken, hasStoredToken } from "@/auth-state";
 import { redirectOnAuthFailure } from "@/utils/auth-redirect";
 
 const mockedClearAccessToken = vi.mocked(clearAccessToken);
+const mockedHasStoredToken = vi.mocked(hasStoredToken);
 
 type NavigationStub = { replace: ReturnType<typeof vi.fn>; href: string };
 
@@ -44,6 +46,8 @@ describe("redirectOnAuthFailure", () => {
 
   beforeEach(() => {
     originalLocation = window.location;
+    mockedClearAccessToken.mockClear();
+    mockedHasStoredToken.mockReset().mockReturnValue(false);
   });
 
   afterEach(() => {
@@ -53,7 +57,7 @@ describe("redirectOnAuthFailure", () => {
     });
   });
 
-  it("does nothing when the user is already on an /auth page", () => {
+  it("does nothing when an unauthenticated user is already on an /auth page", () => {
     const nav = installLocation("http://localhost/auth?foo=bar");
 
     redirectOnAuthFailure();
@@ -62,13 +66,23 @@ describe("redirectOnAuthFailure", () => {
     expect(mockedClearAccessToken).not.toHaveBeenCalled();
   });
 
-  it("does nothing on a public route by default", () => {
+  it("clears a revoked stored token without redirecting when parked on an /auth page", () => {
+    mockedHasStoredToken.mockReturnValue(true);
+    const nav = installLocation("http://localhost/auth?foo=bar");
+
+    redirectOnAuthFailure();
+
+    expect(nav.replace).not.toHaveBeenCalled();
+    expect(mockedClearAccessToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the revoked token without redirecting on a public route by default", () => {
     const nav = installLocation("http://localhost/explore");
 
     redirectOnAuthFailure();
 
     expect(nav.replace).not.toHaveBeenCalled();
-    expect(mockedClearAccessToken).not.toHaveBeenCalled();
+    expect(mockedClearAccessToken).toHaveBeenCalledTimes(1);
   });
 
   it("clears the token and redirects to /auth on a protected route", async () => {

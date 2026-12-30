@@ -138,6 +138,12 @@ func deleteUserTargetsTx(ctx context.Context, tx *sql.Tx, userID int32, targets 
 	if err := deleteMemoRelationsTx(ctx, tx, memoIDs); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memo_change_log WHERE creator_id = $1", userID); err != nil {
+		return errors.Wrap(err, "failed to delete user memo change logs")
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM idempotency_record WHERE user_id = $1", userID); err != nil {
+		return errors.Wrap(err, "failed to delete user idempotency records")
+	}
 	if err := deleteUserRowTx(ctx, tx, userID); err != nil {
 		return err
 	}

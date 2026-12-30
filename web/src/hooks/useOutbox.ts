@@ -1,19 +1,24 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { applyCreatedMemo, memoKeys } from "@/hooks/useMemoQueries";
+import { useMutationOutboxRecords, useOutboxUser } from "@/hooks/useLocalQuery";
+import { applyCreatedMemo, memoKeys, patchMemoInCollectionQueries } from "@/hooks/useMemoQueries";
 import { useReachability } from "@/hooks/useReachability";
 import { userKeys, userUsageQueryOptions } from "@/hooks/useUserQueries";
 import { uploadWithSpec } from "@/lib/attachment-upload";
+import { getDevicePreferences, subscribeDevicePreferences } from "@/lib/device-preferences";
 import { getErrorMessage } from "@/lib/error";
 import {
+  discardMutationRecord,
   getMutationOutboxRecords,
+  isMutationOutboxAvailable,
   loadMutationOutbox,
   type MutationOutboxRecord,
-  requestMutationOutboxDrain,
+  retryMutationRecord,
   setMutationOutboxUser,
-  startMutationOutboxDrain,
   subscribeMutationOutbox,
+  subscribeMutationOutboxElsewhere,
 } from "@/lib/offline/mutation-outbox";
+import { requestMutationOutboxDrain, startMutationOutboxDrain } from "@/lib/offline/mutation-outbox-drain";
 import {
   discardOutboxRecord,
   getOutboxItems,
@@ -27,22 +32,30 @@ import {
   subscribeOutboxElsewhere,
 } from "@/lib/offline/outbox";
 import { requestOutboxDrain, startOutboxDrain } from "@/lib/offline/outbox-drain";
+import { getPendingFilesVersion, subscribePendingFiles } from "@/lib/offline/pending-files";
 import { getReachability, onReachable, subscribeReachability } from "@/lib/offline/reachability";
 import { forgetUnavailableMemo } from "@/lib/offline/reading-copy";
 import { onServiceWorkerSyncWakeup } from "@/lib/offline/register-sw";
-import { deleteReplicaMemos, loadReplica, syncReplica, upsertReplicaMemos } from "@/lib/offline/replica";
+import { deleteReplicaMemos, getBaseReplicaMemo, loadReplica, syncReplica, upsertReplicaMemos } from "@/lib/offline/replica";
 import { showErrorToast, toast } from "@/lib/toast";
 import type { Memo } from "@/types/proto/api/memo_service_pb";
 import { translate } from "@/utils/i18n";
+
+export { useMutationOutboxRecords, useOutboxUser };
 
 /** The current user's unsent memos, oldest first. */
 export function useOutboxItems(): OutboxItem[] {
   return useSyncExternalStore(subscribeOutbox, getOutboxItems, getOutboxItems);
 }
 
-/** The current user's unsent edits and deletes on existing memos, oldest first. */
-export function useMutationOutboxRecords(): MutationOutboxRecord[] {
-  return useSyncExternalStore(subscribeMutationOutbox, getMutationOutboxRecords, getMutationOutboxRecords);
+/** Whether the browser's durable mutation outbox is currently available for offline edits/deletes. */
+export function useMutationOutboxAvailable(): boolean {
+  return useSyncExternalStore(subscribeMutationOutbox, isMutationOutboxAvailable, isMutationOutboxAvailable);
+}
+
+/** Subscribes to local pending attachment blob URL changes so attachment rows/galleries re-render when bytes settle. */
+export function usePendingFilesVersion(): number {
+  return useSyncExternalStore(subscribePendingFiles, getPendingFilesVersion, getPendingFilesVersion);
 }
 
 /** The outbox item behind a memo that has not been sent yet, or undefined for any other memo. */
@@ -87,11 +100,12 @@ function useSettled(since: number | undefined): boolean {
   return remaining !== undefined && remaining <= 0;
 }
 
-/** Whether a memo in the outbox should be marked as waiting: see SETTLE_MS. */
-export function useShowsAsWaiting(item: OutboxItem | undefined): boolean {
+/** Whether a queued create or mutation should be marked as waiting: see SETTLE_MS. */
+export function useShowsAsWaiting(entry: OutboxItem | MutationOutboxRecord | undefined): boolean {
   const unreachable = useReachability() === "unreachable";
-  const settled = useSettled(item?.record.createdAt);
-  return Boolean(item) && (unreachable || settled);
+  const since = entry ? ("record" in entry ? entry.record.createdAt : (entry.createdAt ?? entry.clientWriteTime)) : undefined;
+  const settled = useSettled(since);
+  return Boolean(entry) && (unreachable || settled);
 }
 
 export interface SyncStatus {
@@ -102,6 +116,7 @@ export interface SyncStatus {
   /** Memos the server did not accept, which need the user. */
   failed: number;
   items: OutboxItem[];
+  mutations: MutationOutboxRecord[];
 }
 
 /** The one status the app shows: is it offline, and is anything waiting or stuck. */
@@ -112,17 +127,15 @@ export function useSyncStatus(): SyncStatus {
   const failed = items.filter((item) => item.record.state === "rejected").length + mutations.filter((m) => m.state === "rejected").length;
   const queuedCreates = items.filter((item) => item.record.state !== "rejected");
   const queuedMutations = mutations.filter((m) => m.state !== "rejected");
-  const oldestPendingAt = useMemo(() => {
-    const times = [queuedCreates[0]?.record.createdAt, queuedMutations[0]?.clientWriteTime].filter((t): t is number => t !== undefined);
-    return times.length > 0 ? Math.min(...times) : undefined;
-  }, [queuedCreates, queuedMutations]);
+  const times = [...queuedCreates.map((item) => item.record.createdAt), ...queuedMutations.map((m) => m.createdAt ?? m.clientWriteTime)];
+  const oldestPendingAt = times.length > 0 ? Math.min(...times) : undefined;
   const settled = useSettled(oldestPendingAt);
   const waiting = queuedCreates.length + queuedMutations.length;
   const kind = unreachable ? "offline" : failed > 0 ? "failed" : waiting > 0 && settled ? "waiting" : "synced";
-  return { kind, waiting, failed, items };
+  return { kind, waiting, failed, items, mutations };
 }
 
-/** What the user can do with an unsent memo. */
+/** What the user can do with an unsent memo or queued mutation. */
 export function useOutboxActions() {
   const queryClient = useQueryClient();
   return {
@@ -147,6 +160,30 @@ export function useOutboxActions() {
       },
       [queryClient],
     ),
+    /** Puts a rejected edit/delete mutation back in the queue and sends. */
+    retryMutation: useCallback(async (memoName: string) => {
+      await retryMutationRecord(memoName);
+    }, []),
+    /** Discards a queued or rejected edit/delete mutation and restores the server-confirmed base memo. */
+    discardMutation: useCallback(
+      async (memoName: string) => {
+        try {
+          await discardMutationRecord(memoName);
+        } catch (error) {
+          showErrorToast(getErrorMessage(error));
+          return;
+        }
+        const base = getBaseReplicaMemo(memoName);
+        if (base) {
+          queryClient.setQueryData(memoKeys.detail(memoName), base);
+        } else {
+          void queryClient.invalidateQueries({ queryKey: memoKeys.detail(memoName), exact: true });
+        }
+        void queryClient.invalidateQueries({ queryKey: memoKeys.lists() });
+        void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
+      },
+      [queryClient],
+    ),
     /** Tries to sync everything that is waiting, now. */
     syncNow: useCallback(() => {
       requestOutboxDrain();
@@ -157,9 +194,10 @@ export function useOutboxActions() {
 
 /**
  * Runs the outbox, mutation outbox, and local replica delta sync for the signed-in user.
- * Mounted once, at the root.
+ * Local reads hydrate immediately (including snapshot cold boot), while network drains and
+ * server replica sync wait until `verified` confirms the active server session identity.
  */
-export function useOutboxRuntime(user: string | undefined) {
+export function useOutboxRuntime(user: string | undefined, verified = true) {
   const queryClient = useQueryClient();
   // One spell without the server: whether there was one, and how many memos synced after it.
   const spell = useRef({ offline: false, synced: 0 });
@@ -192,64 +230,105 @@ export function useOutboxRuntime(user: string | undefined) {
   useEffect(() => {
     setOutboxUser(user);
     setMutationOutboxUser(user);
+    if (user) {
+      void Promise.all([loadOutbox(), loadMutationOutbox()]);
+    }
   }, [user]);
 
-  // Load the normalized local replica immediately and delta-sync in the background whenever online.
+  // Load the normalized local replica immediately for offline reads, and delta-sync only
+  // once the active session identity has been verified against the server. Also reload/sync
+  // if the user toggles "Keep memos on this device" back on during the session.
   useEffect(() => {
     if (!user) {
       void loadReplica(undefined);
       return;
     }
-    void loadReplica(user).then(() => {
-      if (getReachability() === "online") void syncReplica(user);
+    let cancelled = false;
+    const loadAndSync = () => {
+      void loadReplica(user).then(() => {
+        if (!cancelled && verified && getReachability() === "online") void syncReplica(user);
+      });
+    };
+    loadAndSync();
+    let kept = getDevicePreferences().keepOnDevice;
+    const stopPrefs = subscribeDevicePreferences(() => {
+      const keep = getDevicePreferences().keepOnDevice;
+      if (keep && !kept) loadAndSync();
+      kept = keep;
     });
-    const stopReachable = onReachable(() => void syncReplica(user));
+    if (!verified) {
+      return () => {
+        cancelled = true;
+        stopPrefs();
+      };
+    }
+    const stopReachable = onReachable(() => {
+      if (!cancelled) void syncReplica(user);
+    });
     const onVisible = () => {
-      if (document.visibilityState === "visible" && getReachability() === "online") {
+      if (!cancelled && document.visibilityState === "visible" && getReachability() === "online") {
         void syncReplica(user);
       }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      cancelled = true;
+      stopPrefs();
       stopReachable();
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [user]);
+  }, [user, verified]);
 
   // The user's size limits, so a memo that is too large is refused when it is saved and not
   // hours later from the queue. Failing to learn them only means the server decides.
   useEffect(() => {
-    if (user) void queryClient.prefetchQuery({ ...userUsageQueryOptions(user), staleTime: 5 * 60 * 1000 });
-  }, [user, queryClient]);
+    if (user && verified) void queryClient.prefetchQuery({ ...userUsageQueryOptions(user), staleTime: 5 * 60 * 1000 });
+  }, [user, verified, queryClient]);
 
-  // A memo another tab sent is in that tab's caches, not in this one's: fetch what changed.
+  // A memo or mutation another tab sent is in that tab's caches, not in this one's: fetch what changed.
   useEffect(() => {
-    if (!user) return;
-    return subscribeOutboxElsewhere((removed) => {
-      if (removed.length === 0) return;
+    if (!user || !verified) return;
+    const refreshCaches = () => {
       void syncReplica(user);
       void queryClient.invalidateQueries({ queryKey: memoKeys.all });
       void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
+    };
+    const stopCreateElsewhere = subscribeOutboxElsewhere((removed) => {
+      if (removed.length > 0) refreshCaches();
     });
-  }, [user, queryClient]);
+    const stopMutationElsewhere = subscribeMutationOutboxElsewhere(({ removed }) => {
+      if (removed.length > 0) refreshCaches();
+    });
+    return () => {
+      stopCreateElsewhere();
+      stopMutationElsewhere();
+    };
+  }, [user, verified, queryClient]);
 
-  // The outbox could not be read at the start, when another tab held the database for a
-  // moment. Each time the tab is shown again it is read once more, until it can be.
+  // The outboxes could not be read at the start, when another tab held the database for a
+  // moment. Each time the tab is shown again they are read once more, until they can be.
   useEffect(() => {
     if (!user) return;
     const retry = () => {
-      if (document.visibilityState !== "visible" || isOutboxAvailable()) return;
-      // What it finds is sent: the drain's own look, at this same moment, came too early.
-      void loadOutbox().then(() => {
-        if (isOutboxAvailable()) requestOutboxDrain();
-      });
+      if (document.visibilityState !== "visible") return;
+      if (!isOutboxAvailable()) {
+        void loadOutbox().then(() => {
+          if (verified && isOutboxAvailable()) requestOutboxDrain();
+        });
+      }
+      if (!isMutationOutboxAvailable()) {
+        void loadMutationOutbox().then(() => {
+          if (verified && isMutationOutboxAvailable()) requestMutationOutboxDrain();
+        });
+      }
     };
     document.addEventListener("visibilitychange", retry);
     return () => document.removeEventListener("visibilitychange", retry);
-  }, [user]);
+  }, [user, verified]);
 
+  // Start server-mutating drains and SW sync wakeups only after server identity verification.
   useEffect(() => {
-    if (!user) return;
+    if (!user || !verified) return;
     let stopCreateDrain: (() => void) | undefined;
     let stopMutationDrain: (() => void) | undefined;
     let cancelled = false;
@@ -258,23 +337,54 @@ export function useOutboxRuntime(user: string | undefined) {
       stopCreateDrain = startOutboxDrain({
         onSent: async (memo) => {
           if (spell.current.offline) spell.current.synced++;
-          await upsertReplicaMemos(user, [memo]);
-          return applyCreatedMemo(queryClient, memo, memo.parent);
+          await applyCreatedMemo(queryClient, memo, memo.parent);
         },
+        onSettled: () => requestMutationOutboxDrain(),
         upload: (spec, file) => uploadWithSpec(spec, file),
       });
       stopMutationDrain = startMutationOutboxDrain({
-        onUpdated: async (memo) => {
+        onCommitted: () => {
           if (spell.current.offline) spell.current.synced++;
-          await upsertReplicaMemos(user, [memo]);
+        },
+        onUpdated: async (memo) => {
+          if (memo.creator === user) await upsertReplicaMemos(user, [memo]);
           queryClient.setQueryData(memoKeys.detail(memo.name), memo);
+          patchMemoInCollectionQueries(queryClient, memo);
+          if (memo.parent) {
+            void queryClient.invalidateQueries({ queryKey: memoKeys.comments(memo.parent) });
+            void queryClient.invalidateQueries({ queryKey: memoKeys.detail(memo.parent) });
+          }
           void queryClient.invalidateQueries({ queryKey: memoKeys.lists() });
           void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
         },
         onDeleted: async (memoName) => {
-          if (spell.current.offline) spell.current.synced++;
-          await deleteReplicaMemos([memoName]);
-          await forgetUnavailableMemo(queryClient, memoName);
+          const priorParent =
+            getBaseReplicaMemo(memoName)?.parent ?? queryClient.getQueryData<Memo | null>(memoKeys.detail(memoName))?.parent;
+          // Reconcile against the server's change log BEFORE the delete record leaves the outbox:
+          // - If the server deleted the memo, delta sync applies its DELETE tombstone.
+          // - If LWW skipped deletion because a newer edit exists, delta sync keeps/updates the
+          //   surviving memo in the replica (even if an SSE wakeup already consumed that change).
+          // - If syncReplica could not run (network dropped right after DeleteMemo or keepOnDevice
+          //   is disabled), remove the memo locally so confirmed server deletes never resurrect;
+          //   an LWW-surviving memo will still be restored on the next online delta sync.
+          const synced = await syncReplica(user);
+          const surviving = synced ? getBaseReplicaMemo(memoName) : undefined;
+          if (synced && surviving) {
+            queryClient.setQueryData(memoKeys.detail(memoName), surviving);
+            patchMemoInCollectionQueries(queryClient, surviving);
+          } else {
+            if (!synced) await deleteReplicaMemos([memoName]);
+            await forgetUnavailableMemo(queryClient, memoName);
+          }
+          // Always invalidate detail (including when keepOnDevice is off or sync failed so
+          // LWW-surviving memos and deleted memos both settle to authoritative server truth),
+          // plus any parent comment thread and count.
+          void queryClient.invalidateQueries({ queryKey: memoKeys.detail(memoName) });
+          const parentName = surviving?.parent ?? priorParent;
+          if (parentName) {
+            void queryClient.invalidateQueries({ queryKey: memoKeys.comments(parentName) });
+            void queryClient.invalidateQueries({ queryKey: memoKeys.detail(parentName) });
+          }
           void queryClient.invalidateQueries({ queryKey: memoKeys.lists() });
           void queryClient.invalidateQueries({ queryKey: userKeys.stats() });
         },
@@ -291,5 +401,5 @@ export function useOutboxRuntime(user: string | undefined) {
       stopMutationDrain?.();
       stopSwWakeup();
     };
-  }, [user, queryClient]);
+  }, [user, verified, queryClient]);
 }

@@ -4,8 +4,9 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import useCurrentUser from "@/hooks/useCurrentUser";
 import { updateDevicePreferences, useDevicePreferences } from "@/hooks/useDevicePreferences";
-import { useOutboxItems } from "@/hooks/useOutbox";
+import { useMutationOutboxRecords, useOutboxItems } from "@/hooks/useOutbox";
 import { canKeepReadingCopy, clearReadingCopy, measureReadingCopy, subscribeReadingCopy, syncImageCache } from "@/lib/offline/reading-copy";
+import { subscribeReplica } from "@/lib/offline/replica";
 import { formatFileSize } from "@/utils/format";
 import { useTranslate } from "@/utils/i18n";
 import SettingGroup from "./SettingGroup";
@@ -39,23 +40,30 @@ const OfflineSection = () => {
   // The copy grows as pages are opened and is emptied by the switch; the figures follow it.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = subscribeReadingCopy(() => {
+    const scheduleMeasure = () => {
       clearTimeout(timer);
       timer = setTimeout(() => void queryClient.invalidateQueries({ queryKey: USAGE_KEY }), MEASURE_DELAY_MS);
-    });
+    };
+    const unsubscribeCopy = subscribeReadingCopy(scheduleMeasure);
+    const unsubscribeReplica = subscribeReplica(scheduleMeasure);
     return () => {
       clearTimeout(timer);
-      unsubscribe();
+      unsubscribeCopy();
+      unsubscribeReplica();
     };
   }, [queryClient]);
 
   const items = useOutboxItems().filter(({ record }) => record.user === user?.name);
+  const mutations = useMutationOutboxRecords().filter((record) => record.user === user?.name);
   const comments = items.filter(({ memo }) => memo.parent).length;
-  const memos = items.length - comments;
-  const failed = items.filter(({ record }) => record.state === "rejected").length;
-  const files = items.flatMap(({ record }) => record.files ?? []);
+  const memos = items.length - comments + mutations.length;
+  const failed =
+    items.filter(({ record }) => record.state === "rejected").length + mutations.filter((record) => record.state === "rejected").length;
+  const files = [...items.flatMap(({ record }) => record.files ?? []), ...mutations.flatMap((record) => record.files ?? [])];
   const pendingBytes =
-    items.reduce((sum, { record }) => sum + record.request.byteLength, 0) + files.reduce((sum, file) => sum + file.size, 0);
+    items.reduce((sum, { record }) => sum + record.request.byteLength, 0) +
+    mutations.reduce((sum, record) => sum + (record.patchBytes?.byteLength ?? 0), 0) +
+    files.reduce((sum, file) => sum + file.size, 0);
 
   const count = (value: number) => new Intl.NumberFormat(i18n.language).format(value);
   // A figure that counts nothing recedes; one that is still being measured holds its place.
@@ -74,7 +82,7 @@ const OfflineSection = () => {
   const handleChange = (keepOnDevice: boolean) => {
     updateDevicePreferences({ keepOnDevice });
     if (!keepOnDevice) void clearReadingCopy();
-    void syncImageCache(Boolean(user));
+    else void syncImageCache(user?.name);
   };
 
   return (
@@ -106,7 +114,7 @@ const OfflineSection = () => {
           )}
         </SettingGroup>
       )}
-      {items.length > 0 && (
+      {(items.length > 0 || mutations.length > 0) && (
         <SettingGroup showSeparator title={t("offline.waiting-title")} description={t("setting.offline.pending-hint")}>
           <StatStrip
             figures={[

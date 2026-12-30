@@ -148,19 +148,29 @@ describe("reading copy", () => {
       expect(changed).toHaveBeenCalledTimes(2);
     });
 
-    it("counts cached image entries, including responses without a length, and never creates a missing cache", async () => {
-      const cache = {
-        keys: async () => ["thumbnail", "original"],
-        match: async (key: string) =>
-          key === "thumbnail" ? new Response("abc", { headers: { "Content-Length": "3" } }) : new Response("image"),
+    it("counts cached image and attachment entries, including responses without a length, and never creates a missing cache", async () => {
+      const imageCache = {
+        keys: async () => [
+          { url: "https://example.com/file/attachments/thumbnail" },
+          { url: "https://example.com/file/attachments/original" },
+        ],
+        match: async (key: { url: string }) =>
+          key.url.endsWith("/thumbnail") ? new Response("abc", { headers: { "Content-Length": "3" } }) : new Response("image"),
       };
-      const storage = { has: vi.fn().mockResolvedValue(true), open: vi.fn().mockResolvedValue(cache) };
+      const attachmentCache = {
+        keys: async () => [{ url: "https://example.com/file/attachments/doc.pdf" }],
+        match: async () => new Response("pdfbytes", { headers: { "Content-Length": "8" } }),
+      };
+      const storage = {
+        has: vi.fn().mockImplementation(async (name: string) => name === "memos-images" || name === "memos-attachments"),
+        open: vi.fn().mockImplementation(async (name: string) => (name === "memos-images" ? imageCache : attachmentCache)),
+      };
       vi.stubGlobal("caches", storage);
       vi.stubGlobal("navigator", { locks: { request: (_name: string, _options: unknown, read: () => Promise<unknown>) => read() } });
-      expect(await measureReadingCopy(ALICE)).toMatchObject({ imageCount: 2, imageBytes: 8 });
+      expect(await measureReadingCopy(ALICE)).toMatchObject({ imageCount: 3, imageBytes: 16 });
       storage.has.mockResolvedValue(false);
       expect(await measureReadingCopy(ALICE)).toMatchObject({ imageCount: 0, imageBytes: 0 });
-      expect(storage.open).toHaveBeenCalledTimes(1);
+      expect(storage.open).toHaveBeenCalledTimes(2);
     });
 
     it("is only possible in a secure context, and only while the device switch is on", () => {
@@ -361,10 +371,10 @@ describe("reading copy", () => {
     });
 
     it("reads a compatible snapshot from a previous build and rejects a different schema", async () => {
-      const snapshot = { kind: "account", user: ALICE, savedAt: Date.now(), build: "previous", schema: 1, value: { name: ALICE } };
+      const snapshot = { kind: "account", user: ALICE, savedAt: Date.now(), build: "previous", schema: 2, value: { name: ALICE } };
       await withStore(SNAPSHOT_STORE, "readwrite", (store) => store.put(snapshot));
       expect(await loadSnapshot("account")).toEqual({ user: ALICE, value: { name: ALICE } });
-      await withStore(SNAPSHOT_STORE, "readwrite", (store) => store.put({ ...snapshot, schema: 2 }));
+      await withStore(SNAPSHOT_STORE, "readwrite", (store) => store.put({ ...snapshot, schema: 3 }));
       expect(await loadSnapshot("account")).toBeUndefined();
     });
 

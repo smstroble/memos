@@ -75,9 +75,9 @@ interface Props {
   /** Route-owned first-use content for an empty, unfiltered list. Without it the generic placeholder shows. */
   emptyState?: ReactNode;
   /**
-   * Show the current user's unsent memos at the top. Set by the list a composer belongs to:
-   * the browser cannot evaluate a filter, so an unsent memo shows where it was written and
-   * not in other filtered views.
+   * Show the current user's unsent memos at the top of the plain timeline. Filtered views
+   * backed by the personal local replica already include matching pending memos via the
+   * replica projection.
    */
   showPending?: boolean;
   /** With `showPending`: only unsent memos filed in this Space. */
@@ -244,8 +244,8 @@ const PagedMemoList = (props: Props) => {
   const showLoader = useDelayedFlag(isDisplayPending, LOADING_INDICATOR_DELAY_MS);
 
   // Memos still in the outbox, newest first. Comments show under their parent, not here.
-  // They lead the plain timeline only: whether one belongs in a filtered view is the server's
-  // call, and showing it there would put a memo under a tag it does not have.
+  // Prepend on the unfiltered timeline; filtered views backed by the personal local replica
+  // already evaluate and project matching pending memos via replica.ts.
   const hasFilters = filters.length > 0 || memoView !== undefined;
   const outboxItems = useOutboxItems();
   const { showPending, pendingSpace } = props;

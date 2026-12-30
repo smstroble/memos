@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
@@ -255,6 +257,9 @@ func (s *APIService) DeleteSpace(ctx context.Context, request *apipb.DeleteSpace
 	deleteResult, err := s.Store.DeleteSpace(ctx, &store.DeleteSpace{ID: space.ID, ActorUserID: currentUser.ID})
 	if err != nil {
 		return nil, mapSpaceMutationError(err, "failed to delete space")
+	}
+	for _, deleted := range deleteResult.DeletedMemos {
+		s.recordMemoChange(ctx, deleted.CreatorID, deleted.UID, store.MemoChangeActionDelete)
 	}
 	s.SSEHub.publishSpaceChanged()
 	if err := s.cleanupDeletedAttachmentStorage(ctx, deleteResult.Attachments); err != nil {
@@ -546,6 +551,9 @@ func (s *APIService) AcceptSpaceInvitation(ctx context.Context, request *apipb.A
 	if err != nil {
 		return nil, mapSpaceMutationError(err, "failed to accept space invitation")
 	}
+	// Re-emit UPSERT events for any SPACE-visibility memos authored by this member in
+	// this Space so offline replicas restore them after a prior membership removal.
+	s.recordSpaceMemberMemoChanges(ctx, invitation.SpaceID, currentUser.ID, store.MemoChangeActionUpsert)
 	s.archiveSpaceInvitationNotifications(ctx, currentUser.ID, invitation.SpaceID)
 	s.SSEHub.publishSpaceChanged()
 	return convertSpaceMemberFromStore(space, currentUser, member), nil
@@ -764,6 +772,35 @@ func (s *APIService) DeleteSpaceMember(ctx context.Context, request *apipb.Delet
 	}, currentUser.ID); err != nil {
 		return nil, mapSpaceMutationError(err, "failed to delete space member")
 	}
+	s.recordSpaceMemberMemoChanges(ctx, targetMembership.SpaceID, targetMembership.UserID, store.MemoChangeActionDelete)
 	s.SSEHub.publishSpaceChanged()
 	return &emptypb.Empty{}, nil
+}
+
+// recordSpaceMemberMemoChanges emits change-log entries for SPACE-visibility memos
+// authored by userID in spaceID so offline replicas either purge revoked memos or
+// restore them when membership is re-granted.
+func (s *APIService) recordSpaceMemberMemoChanges(ctx context.Context, spaceID, userID int32, action store.MemoChangeAction) {
+	syncCtx, cancel := detachedSyncContext(ctx)
+	defer cancel()
+	candidateMemos, err := s.Store.ListMemos(syncCtx, &store.FindMemo{
+		CreatorID:      &userID,
+		VisibilityList: []store.Visibility{store.SpaceAudience},
+		ExcludeContent: true,
+	})
+	if err != nil {
+		slog.Warn("Failed to list space member memos for change log",
+			slog.Int64("space_id", int64(spaceID)),
+			slog.Int64("user_id", int64(userID)),
+			slog.String("action", string(action)),
+			slog.Any("err", err),
+		)
+		return
+	}
+	now := time.Now().Unix()
+	for _, m := range candidateMemos {
+		if m.SpaceID != nil && *m.SpaceID == spaceID {
+			s.recordMemoChangeAt(syncCtx, userID, m.UID, action, min(m.UpdatedTs, now))
+		}
+	}
 }

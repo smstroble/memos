@@ -3,6 +3,7 @@ import { timestampDate, timestampFromDate } from "@bufbuild/protobuf/wkt";
 import { isEqual } from "lodash-es";
 import { getEditorReferenceRelations } from "@/components/MemoMetadata/Relation/relationHelpers";
 import { draftFileId } from "@/lib/offline/drafts";
+import { uploadPendingMutationFiles } from "@/lib/offline/mutation-outbox-drain";
 import type { QueuedFile } from "@/lib/offline/outbox";
 import type { Attachment } from "@/types/proto/api/attachment_service_pb";
 import { AttachmentSchema } from "@/types/proto/api/attachment_service_pb";
@@ -63,7 +64,9 @@ function buildUpdateMask(
   }
   if (!isEqual(allAttachments, prevMemo.attachments)) {
     mask.add("attachments");
-    patch.attachments = toAttachmentReferences(allAttachments);
+    // Keep full attachment metadata on the patch so offline fallback (TransportError on
+    // updateMemo) and optimistic caches retain filename/type/size; the RPC layer strips to { name }.
+    patch.attachments = allAttachments;
   }
   const previousReferenceRelations = getEditorReferenceRelations(prevMemo.relations, prevMemo.name);
   const nextReferenceRelations = getEditorReferenceRelations(state.metadata.relations, prevMemo.name);
@@ -209,8 +212,13 @@ export const memoService = {
     // from there. So does an edit of a memo still waiting there, or an offline edit of a
     // personal saved memo. Replacing a saved drawing still needs the server now.
     const editsQueued = Boolean(options.memoName && operations.updateQueuedMemo && operations.isQueuedMemo?.(options.memoName));
+    const changesSpace = Boolean(options.baseMemo && (state.metadata.space || undefined) !== (options.baseMemo.space || undefined));
     const editsOffline = Boolean(
-      options.memoName && !editsQueued && operations.queueOfflineUpdate && operations.canQueueOfflineUpdate?.(options.memoName),
+      options.memoName &&
+        !editsQueued &&
+        !changesSpace &&
+        operations.queueOfflineUpdate &&
+        operations.canQueueOfflineUpdate?.(options.memoName),
     );
     const queues =
       replacements.length === 0 && (editsOffline || ((editsQueued || !options.memoName) && (operations.canQueueMemo?.() ?? false)));
@@ -248,7 +256,6 @@ export const memoService = {
       // which its card shows until the server has the memo.
       if (editsQueued && queues && operations.updateQueuedMemo) {
         if (mask.size === 0) return { memoName: prevMemo.name, hasChanges: false };
-        if (mask.has("attachments")) patch.attachments = allAttachments;
         const memo = await operations.updateQueuedMemo(patch, Array.from(mask), queuedFiles);
         return { memoName: memo.name, hasChanges: true };
       }
@@ -257,13 +264,29 @@ export const memoService = {
       // its new files so it syncs with LWW + Idempotency-Key when the server answers.
       if (editsOffline && queues && operations.queueOfflineUpdate && !mask.has("space")) {
         if (mask.size === 0) return { memoName: prevMemo.name, hasChanges: false };
-        if (mask.has("attachments")) patch.attachments = allAttachments;
         const memo = await operations.queueOfflineUpdate(patch, Array.from(mask), queuedFiles);
         return { memoName: memo.name, hasChanges: true };
       }
 
+      // If we deferred file uploads for an offline edit but `mask` later added `"space"`,
+      // upload those files now so online `updateMemo` never sends unuploaded local attachment IDs.
+      if (queues && additions.length > 0) {
+        const uploaded = await uploadService.uploadFiles(additions, options.onFileUploaded);
+        const byPreviewUrl = new Map(additions.map((file, index) => [file.previewUrl, uploaded[index]]));
+        allAttachments = orderAttachments(
+          mergeUploadedAttachments(state.metadata.attachments, uploaded),
+          byPreviewUrl,
+          state.attachmentOrder,
+        );
+        if (mask.has("attachments")) patch.attachments = allAttachments;
+      }
+
       if (mask.size === 0 && replacements.length === 0) {
         return { memoName: prevMemo.name, hasChanges: false };
+      }
+
+      if (mask.has("attachments")) {
+        await uploadPendingMutationFiles(options.memoName);
       }
 
       let memo = mask.size > 0 ? await operations.updateMemo(patch, Array.from(mask)) : prevMemo;

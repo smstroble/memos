@@ -91,7 +91,7 @@ const MemoHeader: React.FC<MemoHeaderProps> = ({ cardRef, timeDisplay = "relativ
           />
           {spaceMetadata}
         </div>
-        {pending ? <SyncMark item={pending} /> : pendingMutation ? <MutationSyncMark record={pendingMutation} /> : isNew && <NewBadge />}
+        {pending || pendingMutation ? <SyncMark entry={pending ?? pendingMutation} /> : isNew && <NewBadge />}
       </div>
 
       {pending ? <PendingActions item={pending} /> : <SavedActions cardRef={cardRef} showVisibility={showVisibility} />}
@@ -160,59 +160,63 @@ const SavedActions = ({ cardRef, showVisibility }: Pick<MemoHeaderProps, "cardRe
 };
 
 /**
- * Marks a memo that is saved only on this device. One that is waiting gets a small icon, and
- * the words on hover, focus or tap: the status row already says how many are waiting, so the
- * card only has to say which. One the server did not accept needs the user, so it says so in
- * words and in the danger tone; its reason is on the card, under the header.
+ * Marks a memo with unsent changes on this device (a queued create or a queued edit/delete).
+ * Waiting entries get a small icon after SETTLE_MS (or immediately when offline); entries
+ * refused by the server show a danger badge, and refused mutations include Retry/Discard controls.
  */
-const SyncMark = ({ item }: { item: OutboxItem }) => {
+const SyncMark = ({ entry }: { entry: OutboxItem | MutationOutboxRecord | undefined }) => {
   const t = useTranslate();
   const unreachable = useReachability() === "unreachable";
-  const showsAsWaiting = useShowsAsWaiting(item);
+  const showsAsWaiting = useShowsAsWaiting(entry);
+  const { retryMutation, discardMutation } = useOutboxActions();
 
-  if (item.record.state === "rejected") {
+  if (!entry) return null;
+  const isMutation = !("record" in entry);
+  const state = isMutation ? entry.state : entry.record.state;
+  const lastError = isMutation ? entry.lastError : entry.record.lastError;
+
+  if (state === "rejected") {
     return (
       <span data-sync-state="failed" className="flex shrink-0 items-center gap-1 mu-caption text-mu-danger">
         <CircleAlertIcon aria-hidden="true" className="mu-icon-xs shrink-0" />
         {t("offline.sync-failed")}
+        {isMutation && canRetryUnchanged(lastError) && (
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<RotateCwIcon />}
+                  aria-label={t("common.retry")}
+                  onClick={() => void retryMutation(entry.memoName)}
+                />
+              }
+            />
+            <Tooltip.Popup>{t("common.retry")}</Tooltip.Popup>
+          </Tooltip.Root>
+        )}
+        {isMutation && (
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<Trash2Icon />}
+                  aria-label={t("offline.discard")}
+                  onClick={() => void discardMutation(entry.memoName)}
+                />
+              }
+            />
+            <Tooltip.Popup>{t("offline.discard")}</Tooltip.Popup>
+          </Tooltip.Root>
+        )}
       </span>
     );
   }
-  // A memo saved while the server answers passes through in a moment, and is not marked.
+  // A change saved while the server answers passes through in a moment, and is not marked.
   if (!showsAsWaiting) return null;
-  const Icon = unreachable ? CloudOffIcon : CloudUploadIcon;
-  return (
-    <Popover.Root>
-      <Popover.Trigger
-        openOnHover
-        delay={300}
-        data-sync-state="waiting"
-        aria-label={t("offline.on-device")}
-        className={cn(MEMO_HEADER_ACTION_CLASSES, "shrink-0")}
-      >
-        <Icon aria-hidden="true" />
-      </Popover.Trigger>
-      <Popover.Popup align="start" variant="list" className="w-56">
-        <Popover.Title>{t("offline.on-device")}</Popover.Title>
-        <Popover.Description>{t("offline.on-device-description")}</Popover.Description>
-      </Popover.Popup>
-    </Popover.Root>
-  );
-};
-
-/** Marks a saved memo that has local edits waiting in the mutation outbox. */
-const MutationSyncMark = ({ record }: { record: MutationOutboxRecord }) => {
-  const t = useTranslate();
-  const unreachable = useReachability() === "unreachable";
-
-  if (record.state === "rejected") {
-    return (
-      <span data-sync-state="failed" className="flex shrink-0 items-center gap-1 mu-caption text-mu-danger">
-        <CircleAlertIcon aria-hidden="true" className="mu-icon-xs shrink-0" />
-        {t("offline.sync-failed")}
-      </span>
-    );
-  }
   const Icon = unreachable ? CloudOffIcon : CloudUploadIcon;
   return (
     <Popover.Root>

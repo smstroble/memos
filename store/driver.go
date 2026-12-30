@@ -158,7 +158,9 @@ type Driver interface {
 	// Offline sync and idempotency methods.
 	AppendMemoChangeLog(ctx context.Context, entry *MemoChangeLog) (*MemoChangeLog, error)
 	ListMemoChangeLogs(ctx context.Context, find *FindMemoChangeLog) ([]*MemoChangeLog, error)
-	GetLatestMemoChangeSeq(ctx context.Context, creatorID int32) (int64, error)
+	GetMemoChangeSeqBounds(ctx context.Context, creatorID int32) (minSeq int64, maxSeq int64, err error)
+	GetLatestMemoChangeTs(ctx context.Context, creatorID int32, memoUID string) (int64, error)
+	PruneMemoChangeLogs(ctx context.Context, creatorID int32, keepCount int) error
 	GetIdempotencyRecord(ctx context.Context, userID int32, method, key string) (*IdempotencyRecord, error)
 	UpsertIdempotencyRecord(ctx context.Context, record *IdempotencyRecord) error
 	DeleteExpiredIdempotencyRecords(ctx context.Context, beforeTs int64) error

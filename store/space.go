@@ -120,9 +120,10 @@ type DeleteSpace struct {
 	ActorUserID int32
 }
 
-// DeleteSpaceResult contains external resources to clean after commit.
+// DeleteSpaceResult contains external resources and deleted memo references to process after commit.
 type DeleteSpaceResult struct {
-	Attachments []*Attachment
+	Attachments  []*Attachment
+	DeletedMemos []DeletedMemoRef
 }
 
 // SpaceMember associates a user with a space.

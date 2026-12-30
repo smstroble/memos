@@ -25,6 +25,7 @@ import {
   OTHER_USER_RETENTION_MS,
   type OutboxFile,
   type OutboxRecord,
+  outboxRetryStorageKey,
   readOutboxFile,
   refreshOutbox,
   rejectOutboxRecord,
@@ -46,10 +47,10 @@ import { getReachability, isTransportFailure, onReachable } from "./reachability
 /** An unclear failure is retried this many times before the item is set aside. */
 export const MAX_UNCLEAR_ATTEMPTS = 5;
 const LOCK_NAME = "memos-outbox-drain";
-const RETRY_BASE_DELAY_MS = 2_000;
-const RETRY_MAX_DELAY_MS = 60_000;
+export const RETRY_BASE_DELAY_MS = 2_000;
+export const RETRY_MAX_DELAY_MS = 60_000;
 /** How soon to look again when another tab holds the drain. */
-const LOCK_RETRY_MS = 2_000;
+export const LOCK_RETRY_MS = 2_000;
 
 /** What the server's reply to a create means for the item. */
 export type FailureKind =
@@ -91,8 +92,12 @@ export const canRetryUnchanged = (error: { code: Code } | undefined): boolean =>
  * no full stop; it is shown to a person, so it is read as one. `fallback` is used when the
  * failure carried no message.
  */
-export function syncFailureSentence(item: { record: { lastError?: { message: string } } }, fallback: string): string {
-  const reason = item.record.lastError?.message?.trim() || fallback;
+export function syncFailureSentence(
+  item: { record: { lastError?: { message: string } } } | { lastError?: { message: string } },
+  fallback: string,
+): string {
+  const lastError = "record" in item ? item.record.lastError : item.lastError;
+  const reason = lastError?.message?.trim() || fallback;
   return `${reason.charAt(0).toUpperCase()}${reason.slice(1)}${/[.!?。]$/.test(reason) ? "" : "."}`;
 }
 
@@ -119,16 +124,21 @@ export type OutboxUploader = (spec: UploadAttachmentSpec, file: Blob) => Promise
 /** What the drain needs from the app: where sent memos go, and how a file is uploaded. */
 export interface OutboxHandlers {
   onSent: OutboxSink;
+  onSettled?: (memo: Memo) => void;
   upload: OutboxUploader;
 }
 
 const NO_UPLOADER: OutboxUploader = async () => {
   throw new Error("No uploader is registered for the outbox");
 };
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 let sink: OutboxSink = () => undefined;
+let onSettled: ((memo: Memo) => void) | undefined;
 let uploader: OutboxUploader = NO_UPLOADER;
+let active = false;
 let draining = false;
+let rerunRequested = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 // Counts each start and each stop of the drain, so work that outlives one can tell.
 let registration = 0;
@@ -137,6 +147,8 @@ let drainFailures = 0;
 const MAX_DRAIN_RETRIES = 5;
 // Whether this page has ever read the outbox. Only then is a failed read worth another try.
 let outboxWasRead = false;
+
+const isActiveFor = (started: number, user: string) => active && started === registration && user === getOutboxUser();
 
 const toOutboxError = (error: unknown) => ({
   code: error instanceof ConnectError ? error.code : Code.Unknown,
@@ -164,14 +176,14 @@ const STOP: StepResult = { stop: true };
 const unanswered = (): StepResult => (getReachability() === "online" ? { stop: true, retryInMs: RETRY_BASE_DELAY_MS } : STOP);
 
 /** A duplicate ID can be a lost reply or a collision with someone else's memo. */
-async function resolveExisting(record: OutboxRecord, wanted: Memo): Promise<StepResult> {
+async function resolveExisting(record: OutboxRecord, wanted: Memo, started: number): Promise<StepResult> {
   let existing: Memo | undefined;
   try {
     existing = await memoServiceClient.getMemo({ name: memoNameOf(record.id) });
   } catch (error) {
-    if (!hasConnectCode(error, Code.NotFound, Code.PermissionDenied)) return handleFailure(record, error);
+    if (!hasConnectCode(error, Code.NotFound, Code.PermissionDenied)) return handleFailure(record, error, started);
   }
-  if (record.user !== getOutboxUser()) return STOP;
+  if (!isActiveFor(started, record.user)) return STOP;
   if (!existing || existing.creator !== record.user) {
     await renewOutboxRecordId(record.id);
     return CONTINUE;
@@ -179,7 +191,7 @@ async function resolveExisting(record: OutboxRecord, wanted: Memo): Promise<Step
 
   // With no local edits since the first attempt, the server's copy wins as is.
   const edited = record.editedPaths;
-  if (edited?.length === 0) return settle(record, existing);
+  if (edited?.length === 0) return settle(record, existing, started);
   const differences = changedPaths(existing, wanted);
   if (!edited && differences.length) {
     // A pre-upgrade record cannot tell us which side changed. Keep both versions.
@@ -201,12 +213,12 @@ async function resolveExisting(record: OutboxRecord, wanted: Memo): Promise<Step
   ) {
     paths.push("update_time");
   }
-  if (!paths.length) return settle(record, existing);
+  if (!paths.length) return settle(record, existing, started);
 
   // Another tab may have confirmed or edited the memo during the lookup.
   const current = await syncOutboxRecord(record.id);
   if (!current || current.state !== "queued" || !sameRequest(current.request, record.request)) return CONTINUE;
-  if (current.user !== getOutboxUser()) return STOP;
+  if (!isActiveFor(started, current.user)) return STOP;
   let updated: Memo;
   try {
     updated = await memoServiceClient.updateMemo({
@@ -214,9 +226,9 @@ async function resolveExisting(record: OutboxRecord, wanted: Memo): Promise<Step
       updateMask: create(FieldMaskSchema, { paths }),
     });
   } catch (error) {
-    return handleFailure(record, error);
+    return handleFailure(record, error, started);
   }
-  return settle(record, updated);
+  return settle(record, updated, started);
 }
 
 /** What a queued memo differs in from the copy the server holds, as update-mask paths. */
@@ -267,12 +279,12 @@ async function alreadyUploaded(record: OutboxRecord, file: OutboxFile): Promise<
  * Uploads the record's files that the server does not have yet. Each file is marked as
  * started before its upload, so a later attempt knows to ask the server first.
  */
-async function uploadFiles(recordId: string) {
-  const started = registration;
+async function uploadFiles(recordId: string, started: number) {
   for (const { id } of getOutboxRecord(recordId)?.files ?? []) {
     const record = getOutboxRecord(recordId);
     const file = record?.files?.find((candidate) => candidate.id === id);
     if (!record || !file || file.state === "uploaded") continue;
+    if (!isActiveFor(started, record.user)) return;
     if (file.state === "started" && (await alreadyUploaded(record, file))) {
       await markOutboxFile(recordId, id, "uploaded");
       continue;
@@ -283,7 +295,7 @@ async function uploadFiles(recordId: string) {
     // The drain may have been stopped, or the account changed, while this loop was waiting.
     // The uploader sends with whoever is signed in now, so nothing more goes out from here;
     // the author's own drain uploads the file.
-    if (started !== registration || record.user !== getOutboxUser()) return;
+    if (!isActiveFor(started, record.user)) return;
     try {
       await uploader(fromBinary(UploadAttachmentSpecSchema, file.spec), bytes);
     } catch (error) {
@@ -295,11 +307,24 @@ async function uploadFiles(recordId: string) {
   }
 }
 
-async function sendRecord(record: OutboxRecord): Promise<StepResult> {
+/** Deterministic 64-bit hex fingerprint of serialized CreateMemoRequest bytes. */
+function requestFingerprint(bytes: Uint8Array): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+async function sendRecord(record: OutboxRecord, started: number): Promise<StepResult> {
+  if (!isActiveFor(started, record.user)) return STOP;
   try {
-    await uploadFiles(record.id);
+    await uploadFiles(record.id, started);
   } catch (error) {
-    return handleFailure(record, error);
+    return handleFailure(record, error, started);
   }
   // The memo can be edited or discarded while its files upload, here or in another tab, and
   // another tab may have sent it: what is sent is what the database holds now.
@@ -307,25 +332,27 @@ async function sendRecord(record: OutboxRecord): Promise<StepResult> {
   if (!sent || sent.state !== "queued") return CONTINUE;
   // The request goes out with whoever is signed in now. A memo whose author's session ended
   // while its files uploaded is left for that author.
-  if (sent.user !== getOutboxUser()) return CONTINUE;
+  if (!isActiveFor(started, sent.user)) return STOP;
   // An edit may have added a file since the uploads began. The memo is not created before
   // every file it names is on the server; the next pass uploads what is left.
   if (sent.files?.some((file) => file.state !== "uploaded")) return CONTINUE;
-  if (!(await beginOutboxCreate(sent)) || sent.user !== getOutboxUser()) return CONTINUE;
+  if (!(await beginOutboxCreate(sent)) || !isActiveFor(started, sent.user)) return STOP;
   // Both create and replay use the same payload, with attachments reduced to names.
   const request = decodeOutboxRequest(sent);
   const wanted = request.memo ?? create(MemoSchema);
   wanted.attachments = wanted.attachments.map(({ name }) => create(AttachmentSchema, { name }));
   let memo: Memo;
   try {
+    // Include the request revision fingerprint in the Idempotency-Key so identical retries
+    // replay cleanly while a post-edit retry hits AlreadyExists and reconciles via resolveExisting.
     memo = await memoServiceClient.createMemo(request, {
-      headers: { "Idempotency-Key": `create:${sent.id}` },
+      headers: { "Idempotency-Key": `create:${sent.id}:${requestFingerprint(sent.request)}` },
     });
   } catch (error) {
-    if (hasConnectCode(error, Code.AlreadyExists)) return resolveExisting(sent, wanted);
-    return handleFailure(sent, error);
+    if (hasConnectCode(error, Code.AlreadyExists)) return resolveExisting(sent, wanted, started);
+    return handleFailure(sent, error, started);
   }
-  return settle(sent, memo);
+  return settle(sent, memo, started);
 }
 
 /**
@@ -333,33 +360,37 @@ async function sendRecord(record: OutboxRecord): Promise<StepResult> {
  * record may have changed while that request was out, and the user's last word wins over
  * the request that happened to be in flight.
  */
-async function settle(sent: OutboxRecord, memo: Memo): Promise<StepResult> {
+async function settle(sent: OutboxRecord, memo: Memo, started: number): Promise<StepResult> {
   const now = await syncOutboxRecord(sent.id);
   if (!now) return CONTINUE;
-  if (now.discardedAt) return undoDiscardedCreate(now, memo);
+  if (now.discardedAt) return undoDiscardedCreate(now, started, memo);
   // Edited meanwhile: the server holds the older text. The record stays in the queue, and
   // the next pass finds the memo on the server and brings it up to date.
   if (!sameRequest(now.request, sent.request)) return CONTINUE;
   // Switch to the server's files before rendering. Keep the card until the caches
   // are ready, then remove only the revision confirmed by this response.
+  const ownedByCurrent = isActiveFor(started, now.user) && (!memo.creator || memo.creator === now.user);
+  if (!ownedByCurrent) return STOP;
   releaseOutboxFiles(now.id);
-  if (now.user === getOutboxUser()) await sink(memo);
-  await removeOutboxRecord(now.id, sent.request);
+  await sink(memo);
+  const removed = await removeOutboxRecord(now.id, sent.request);
+  if (removed && isActiveFor(started, now.user)) onSettled?.(memo);
   return CONTINUE;
 }
 
 /** An explicit discard survives a lost create reply and a page reload. */
-async function undoDiscardedCreate(record: OutboxRecord, created?: Memo): Promise<StepResult> {
-  if (record.user !== getOutboxUser()) return STOP;
+async function undoDiscardedCreate(record: OutboxRecord, started: number, created?: Memo): Promise<StepResult> {
+  if (!isActiveFor(started, record.user)) return STOP;
   let memo = created;
   try {
     memo ??= await memoServiceClient.getMemo({ name: memoNameOf(record.id) });
-    if (record.user !== getOutboxUser()) return STOP;
+    if (!isActiveFor(started, record.user)) return STOP;
     if (memo.creator === record.user) await memoServiceClient.deleteMemo({ name: memo.name });
   } catch (error) {
+    if (!isActiveFor(started, record.user)) return STOP;
     const verdict = classifyFailure(error);
     if (verdict.kind === "wait" || verdict.kind === "unauthenticated" || verdict.kind === "unreachable")
-      return handleFailure(record, error);
+      return handleFailure(record, error, started);
     if (verdict.kind === "unclear") return unanswered();
     if (hasConnectCode(error, Code.NotFound, Code.PermissionDenied) && !memo) {
       // Another tab's create can still be in flight. Leave its explicit discard for the late reply.
@@ -369,7 +400,7 @@ async function undoDiscardedCreate(record: OutboxRecord, created?: Memo): Promis
       }
     } else if (memo && !hasConnectCode(error, Code.NotFound)) {
       // Keep the server's copy accessible if the compensating delete fails.
-      if (record.user === getOutboxUser()) await sink(memo);
+      if (isActiveFor(started, record.user)) await sink(memo);
     } else if (!memo) {
       return unanswered();
     }
@@ -379,7 +410,8 @@ async function undoDiscardedCreate(record: OutboxRecord, created?: Memo): Promis
 }
 
 /** Applies what a failed upload or create means to the record. */
-async function handleFailure(record: OutboxRecord, error: unknown): Promise<StepResult> {
+async function handleFailure(record: OutboxRecord, error: unknown, started: number): Promise<StepResult> {
+  if (!isActiveFor(started, record.user)) return STOP;
   const verdict = classifyFailure(error);
   switch (verdict.kind) {
     case "unreachable":
@@ -408,12 +440,17 @@ async function handleFailure(record: OutboxRecord, error: unknown): Promise<Step
 
 // The server limits the account. A fresh tab or another enqueue must honor the same deadline.
 const retryDeadlines = new Map<string, number>();
-const retryKey = (user: string) => `memos-outbox-retry-after:${user}`;
 
 function retryDeadline(user: string): number {
   const local = retryDeadlines.get(user) ?? 0;
   try {
-    return Math.max(local, Number(localStorage.getItem(retryKey(user))) || 0);
+    const key = outboxRetryStorageKey(user);
+    const stored = Number(localStorage.getItem(key)) || 0;
+    if (stored > 0 && stored <= Date.now()) {
+      localStorage.removeItem(key);
+      return local;
+    }
+    return Math.max(local, stored);
   } catch {
     return local;
   }
@@ -422,25 +459,26 @@ function retryDeadline(user: string): number {
 function rememberRetryAfter(user: string, delay: number) {
   const deadline = Math.max(retryDeadline(user), Date.now() + delay);
   try {
-    localStorage.setItem(retryKey(user), String(deadline));
+    localStorage.setItem(outboxRetryStorageKey(user), String(deadline));
   } catch {
     retryDeadlines.set(user, deadline);
   }
 }
 
-async function drainQueue() {
+async function drainQueue(started: number) {
   for (;;) {
-    if (getReachability() !== "online") return;
+    if (!active || started !== registration || getReachability() !== "online") return;
     const record = nextQueuedRecord();
     if (!record) return;
     const wait = retryDeadline(record.user) - Date.now();
     if (wait > 0) {
-      requestOutboxDrain(Math.min(wait, 2_147_483_647));
+      requestOutboxDrain(Math.min(wait, MAX_TIMEOUT_MS));
       return;
     }
-    const result = record.discardedAt ? await undoDiscardedCreate(record) : await sendRecord(record);
+    const result = record.discardedAt ? await undoDiscardedCreate(record, started) : await sendRecord(record, started);
+    if (!active || started !== registration) return;
     if (result.stop) {
-      if (result.retryInMs !== undefined) requestOutboxDrain(result.retryInMs);
+      if (result.retryInMs !== undefined) requestOutboxDrain(Math.min(result.retryInMs, MAX_TIMEOUT_MS));
       return;
     }
   }
@@ -450,7 +488,8 @@ async function drainQueue() {
  * Sends what waits, as the database has it. Another tab may have sent or edited a record a
  * moment ago, and sending this tab's older copy of it would put the old text back.
  */
-async function drainFromStorage() {
+async function drainFromStorage(started: number) {
+  if (!active || started !== registration) return;
   if (isOutboxAvailable()) outboxWasRead = true;
   const read = await refreshOutbox();
   // The read failed. Finding "nothing to send" in an outbox that could not be read is not a
@@ -458,7 +497,7 @@ async function drainFromStorage() {
   // fails too. A browser that never had a database is not reported.
   if (!read && outboxWasRead) throw new Error("The outbox could not be read");
   if (read) outboxWasRead = true;
-  await drainQueue();
+  await drainQueue(started);
 }
 
 /**
@@ -466,30 +505,44 @@ async function drainFromStorage() {
  * tab may, which is harmless because a repeated create is answered with AlreadyExists.
  */
 export async function drainOutbox(): Promise<void> {
-  if (draining) return;
+  if (!active) return;
+  if (draining) {
+    rerunRequested = true;
+    return;
+  }
+  const started = registration;
   draining = true;
+  rerunRequested = false;
   try {
     const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
     if (locks) {
       await locks.request(LOCK_NAME, { ifAvailable: true }, async (lock) => {
-        if (lock) await drainFromStorage();
+        if (!active || started !== registration) return;
+        if (lock) await drainFromStorage(started);
         // Another tab is sending. It may stop before it learns of what waits here, so this
         // tab looks again shortly for as long as it has something queued.
         else if (nextQueuedRecord()) requestOutboxDrain(LOCK_RETRY_MS);
       });
     } else {
-      await drainFromStorage();
+      await drainFromStorage(started);
     }
   } finally {
     draining = false;
+    if (rerunRequested && active) {
+      rerunRequested = false;
+      requestOutboxDrain();
+    }
   }
 }
 
 /** Asks for a drain soon, or after a delay. A later request replaces an earlier one. */
 export function requestOutboxDrain(delayMs = 0) {
+  if (!active) return;
   clearTimeout(timer);
+  const clamped = Math.min(Math.max(0, delayMs), MAX_TIMEOUT_MS);
   timer = setTimeout(() => {
     timer = undefined;
+    if (!active) return;
     const started = registration;
     drainOutbox().then(
       () => {
@@ -499,12 +552,12 @@ export function requestOutboxDrain(delayMs = 0) {
         // The browser's storage failed in the middle of a drain. Whatever was written is in
         // the database, so a few later tries pick up from there; without one, what still
         // waits would sit until some unrelated event.
-        if (started !== registration || drainFailures >= MAX_DRAIN_RETRIES) return;
+        if (!active || started !== registration || drainFailures >= MAX_DRAIN_RETRIES) return;
         drainFailures++;
         requestOutboxDrain(backoffDelay(drainFailures));
       },
     );
-  }, delayMs);
+  }, clamped);
 }
 
 /**
@@ -513,7 +566,9 @@ export function requestOutboxDrain(delayMs = 0) {
  */
 export function startOutboxDrain(handlers: OutboxHandlers): () => void {
   sink = handlers.onSent;
+  onSettled = handlers.onSettled;
   uploader = handlers.upload;
+  active = true;
   registration++;
   drainFailures = 0;
   const unsubscribe = onReachable(() => requestOutboxDrain());
@@ -527,6 +582,8 @@ export function startOutboxDrain(handlers: OutboxHandlers): () => void {
   document.addEventListener("visibilitychange", handleVisibility);
   requestOutboxDrain();
   return () => {
+    active = false;
+    rerunRequested = false;
     unsubscribe();
     stopElsewhere();
     document.removeEventListener("visibilitychange", handleVisibility);
@@ -534,6 +591,7 @@ export function startOutboxDrain(handlers: OutboxHandlers): () => void {
     timer = undefined;
     registration++;
     sink = () => undefined;
+    onSettled = undefined;
     uploader = NO_UPLOADER;
   };
 }

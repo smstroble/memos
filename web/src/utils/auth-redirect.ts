@@ -1,4 +1,5 @@
-import { clearAccessToken } from "@/auth-state";
+import { clearAccessToken, hasStoredToken } from "@/auth-state";
+import { releaseAllPendingFiles } from "@/lib/offline/pending-files";
 import { clearReadingCopy } from "@/lib/offline/reading-copy";
 import { ROUTES } from "@/router/routes";
 import { buildAuthRoute, isPublicRoute } from "./redirect-safety";
@@ -23,12 +24,10 @@ export {
 const CLEAR_BEFORE_REDIRECT_MS = 2_000;
 
 /**
- * Imperatively redirects the current document to the auth entry page, preserving
- * the current URL as the `redirect` target. Intended for hard-fail auth paths
- * (e.g. a refresh-token request returning 401 from a non-React context).
- *
- * No-ops when the user is already on an auth page or on a public page that
- * does not require authentication, unless `forceRedirect` is set.
+ * Imperatively handles a confirmed authentication failure (e.g. a refresh-token
+ * request returning 401 from a non-React context): always clears the revoked
+ * session token and cached private data, then redirects to `/auth` unless already
+ * on an auth page or on a public route (without `forceRedirect`).
  */
 export function redirectOnAuthFailure(
   forceRedirect = false,
@@ -40,26 +39,37 @@ export function redirectOnAuthFailure(
   const currentPath = window.location.pathname;
   const currentRedirectPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
 
-  // Already on auth page, nothing to do.
+  // Already on auth page: still purge any revoked stored session/reading copy so a
+  // signed-in user parked on /auth does not retain revoked data offline, without redirecting.
   if (currentPath.startsWith(ROUTES.AUTH)) {
+    if (hasStoredToken()) {
+      clearAccessToken();
+      releaseAllPendingFiles(true);
+      void clearReadingCopy().catch(() => undefined);
+    }
     return;
   }
 
-  // Don't redirect if it's a public route (unless forced, e.g. public visibility is disallowed).
+  // The session ended. Always clear the revoked token and cached private data
+  // (even on public routes like /explore or /memos/:uid) so a subsequent offline
+  // reload never rehydrates the revoked user's snapshot or local replica.
+  // `clearReadingCopy()` clears snapshots, views, replica stores, and media caches
+  // under the durable clearing barrier and resets in-memory replica state.
+  clearAccessToken();
+  releaseAllPendingFiles(true);
+  const cleared = clearReadingCopy().catch(() => undefined);
+
+  // Don't navigate away from a public route (unless forced, e.g. public visibility is disallowed).
   if (!forceRedirect && isPublicRoute(currentPath)) {
     return;
   }
 
-  // The session ended. What the browser kept for it goes with it; the unsent memos stay
-  // for this user's next sign-in.
-  clearAccessToken();
   const target = buildAuthRoute({
     ...options,
     redirect: options?.redirect ?? currentRedirectPath,
   });
   // Leaving the page ends any database work still under way, so the copy is cleared before
   // the page is left. A database that never answers must not hold the user here.
-  const cleared = clearReadingCopy().catch(() => undefined);
   const waitedEnough = new Promise<void>((resolve) => setTimeout(resolve, CLEAR_BEFORE_REDIRECT_MS));
   void Promise.race([cleared, waitedEnough]).then(() => window.location.replace(target));
 }

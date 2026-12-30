@@ -207,6 +207,9 @@ func (s *APIService) finishAttachmentReplace(ctx context.Context, upload *attach
 		// UID, so it goes now.
 		upload.state.replacedLeftover = replaced
 		s.Store.DeleteAttachmentDerivedCaches(replaced)
+		if replaced.MemoID != nil {
+			s.recordMemoChangeByMemoID(ctx, replaced.MemoID, store.MemoChangeActionUpsert)
+		}
 		s.SSEHub.publishMemoChanged()
 		return nil, status.Errorf(codes.Internal, "attachment content was replaced but failed to reload: %v", err)
 	}
@@ -228,6 +231,7 @@ func (s *APIService) finishAttachmentReplace(ctx context.Context, upload *attach
 		s.Store.DeleteAttachmentDerivedCaches(replaced)
 	}
 	if updated.MemoID != nil {
+		s.recordMemoChangeByMemoID(ctx, updated.MemoID, store.MemoChangeActionUpsert)
 		s.SSEHub.publishMemoChanged()
 	}
 	return convertAttachmentFromStore(updated), nil

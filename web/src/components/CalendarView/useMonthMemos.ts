@@ -1,16 +1,15 @@
 import { create } from "@bufbuild/protobuf";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useSyncExternalStore } from "react";
+import { useMemo } from "react";
 import { memoServiceClient } from "@/connect";
 import { useMemoBlurs } from "@/contexts/MemoBlurContext";
 import { useView } from "@/contexts/ViewContext";
+import { canServePersonalReplica, useMutationOutboxRecords, useOutboxUser, useReplicaSnapshot } from "@/hooks/useLocalQuery";
 import { memoKeys } from "@/hooks/useMemoQueries";
 import { useReachability } from "@/hooks/useReachability";
 import { getLocalMonthTimestampRange, withTimestampRange } from "@/lib/calendar-utils";
-import { canEvaluateCELFilter, isPersonalQueryFilter, queryLocalMemos } from "@/lib/offline/local-query";
-import { applyPendingMutationToMemo } from "@/lib/offline/mutation-outbox";
-import { getOutboxUser } from "@/lib/offline/outbox";
-import { getReplicaMemos, isReplicaReady, subscribeReplica } from "@/lib/offline/replica";
+import { queryLocalMemos } from "@/lib/offline/local-query";
+import { applyPendingMutations } from "@/lib/offline/mutation-outbox";
 import { State } from "@/types/proto/api/common_pb";
 import { ListMemosRequestSchema, type Memo } from "@/types/proto/api/memo_service_pb";
 import { buildCalendarMonthModel } from "./dayModel";
@@ -49,7 +48,9 @@ export const useMonthMemos = ({ month, filter, enabled = true }: UseMonthMemosOp
   const { timeBasis } = useView();
   const monthFilter = withTimestampRange(filter, getLocalMonthTimestampRange(month), timeBasis);
   const orderBy = `${timeBasis} asc`;
-  const replicaMemos = useSyncExternalStore(subscribeReplica, getReplicaMemos, getReplicaMemos);
+  const replica = useReplicaSnapshot();
+  const pendingMutations = useMutationOutboxRecords();
+  const outboxUser = useOutboxUser();
   const unreachable = useReachability() === "unreachable";
 
   const query = useQuery({
@@ -59,19 +60,17 @@ export const useMonthMemos = ({ month, filter, enabled = true }: UseMonthMemosOp
     staleTime: 1000 * 60,
   });
 
-  const user = getOutboxUser();
-  const canServeLocal =
-    enabled &&
-    Boolean(user && isReplicaReady(user) && isPersonalQueryFilter(monthFilter, user, State.NORMAL) && canEvaluateCELFilter(monthFilter));
-  const useLocal = canServeLocal && (unreachable || query.data === undefined);
+  const useLocal =
+    canServePersonalReplica(replica, outboxUser, monthFilter, State.NORMAL, enabled) && (unreachable || query.data === undefined);
 
   const memos = useMemo(() => {
     if (useLocal) {
-      return queryLocalMemos(replicaMemos, { state: State.NORMAL, filter: monthFilter, orderBy });
+      return queryLocalMemos(replica.memos, { state: State.NORMAL, filter: monthFilter, orderBy });
     }
     if (!query.data) return NO_MEMOS;
-    return query.data.map(applyPendingMutationToMemo).filter((m): m is Memo => m !== null);
-  }, [useLocal, replicaMemos, monthFilter, orderBy, query.data]);
+    if (pendingMutations.length === 0) return query.data;
+    return applyPendingMutations(query.data, pendingMutations).filter((memo) => (memo.state || State.NORMAL) === State.NORMAL);
+  }, [useLocal, replica.memos, monthFilter, orderBy, query.data, pendingMutations]);
 
   const blurs = useMemoBlurs(memos);
   const model = useMemo(

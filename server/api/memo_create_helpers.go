@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -60,7 +61,7 @@ func (s *APIService) prepareMemoCreate(ctx context.Context, user *store.User, in
 		memo.CreatedTs = input.CreateTime.AsTime().Unix()
 	}
 	if input.UpdateTime != nil && input.UpdateTime.IsValid() {
-		memo.UpdatedTs = input.UpdateTime.AsTime().Unix()
+		memo.UpdatedTs = min(input.UpdateTime.AsTime().Unix(), time.Now().Unix())
 	}
 
 	if err := s.checkMemoContentQuota(ctx, user.ID, memo.Content); err != nil {

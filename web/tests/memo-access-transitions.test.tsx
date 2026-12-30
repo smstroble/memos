@@ -133,4 +133,102 @@ describe("memo access transitions", () => {
     expect(client.getQueryData(memoKeys.detail(memo.name))).toEqual(memo);
     client.clear();
   });
+
+  it("does not write Account A memos into queryClient when an in-flight update settles after an account switch", async () => {
+    const { clearAccessToken, setAccessToken } = await import("@/auth-state");
+    const makeJwt = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
+    const future = new Date(Date.now() + 60_000);
+    setAccessToken(makeJwt("alice"), future);
+    try {
+      const { client, wrapper } = setup();
+      const privateMemo = create(MemoSchema, { name: "memos/alice-secret", creator: "users/alice", content: "alice private" });
+      client.setQueryData(memoKeys.detail(privateMemo.name), privateMemo);
+
+      let rejectUpdate!: (error: Error) => void;
+      let resolveUpdate!: (memo: typeof privateMemo) => void;
+      api.updateMemo
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, fail) => {
+              rejectUpdate = fail;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveUpdate = resolve;
+            }),
+        );
+
+      const { result } = renderHook(() => useUpdateMemo(privateMemo.name), { wrapper });
+      act(() => result.current.mutate({ update: { name: privateMemo.name, content: "edited 1" }, updateMask: ["content"] }));
+      await waitFor(() => expect(api.updateMemo).toHaveBeenCalledTimes(1));
+
+      // Account switches to Bob and clears Account A's queryClient before Alice's RPC settles.
+      setAccessToken(makeJwt("bob"), future);
+      client.clear();
+
+      await act(async () => {
+        rejectUpdate(new ConnectError("Account changed", Code.Aborted));
+      });
+      // onError must NOT restore Alice's previousMemo into Bob's queryClient.
+      expect(client.getQueryData(memoKeys.detail(privateMemo.name))).toBeUndefined();
+
+      // Now test onSuccess after an account switch.
+      setAccessToken(makeJwt("alice"), future);
+      client.setQueryData(memoKeys.detail(privateMemo.name), privateMemo);
+      act(() => result.current.mutate({ update: { name: privateMemo.name, content: "edited 2" }, updateMask: ["content"] }));
+      await waitFor(() => expect(api.updateMemo).toHaveBeenCalledTimes(2));
+
+      setAccessToken(makeJwt("bob"), future);
+      client.clear();
+
+      await act(async () => {
+        resolveUpdate(create(MemoSchema, { name: privateMemo.name, creator: "users/alice", content: "edited 2" }));
+      });
+      expect(client.getQueryData(memoKeys.detail(privateMemo.name))).toBeUndefined();
+      client.clear();
+    } finally {
+      clearAccessToken();
+    }
+  });
+
+  it("reflects edits to a queued create-outbox memo in useMemo even after detail query cached the initial pending copy", async () => {
+    const { IDBFactory } = await import("fake-indexeddb");
+    const { closeOfflineDatabaseForTests } = await import("@/lib/offline/db");
+    const { enqueueMemo, loadOutbox, resetOutboxForTests, setOutboxUser, updateQueuedMemo } = await import("@/lib/offline/outbox");
+    const { CreateMemoRequestSchema } = await import("@/types/proto/api/memo_service_pb");
+
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    closeOfflineDatabaseForTests();
+    resetOutboxForTests();
+    await loadOutbox();
+    setOutboxUser("users/alice");
+
+    try {
+      const queued = await enqueueMemo(
+        create(CreateMemoRequestSchema, { memo: create(MemoSchema, { content: "initial queued text" }) }),
+        "users/alice",
+      );
+      const { client, wrapper } = setup();
+      const { result } = renderHook(() => useMemo(queued.name), { wrapper });
+
+      await waitFor(() => expect(result.current.data?.content).toBe("initial queued text"));
+      // Ensure detail query cache now holds the initial pending copy with a fresh dataUpdatedAt.
+      expect(client.getQueryData<typeof queued>(memoKeys.detail(queued.name))?.content).toBe("initial queued text");
+
+      const id = queued.name.replace(/^memos\//, "");
+      await act(async () => {
+        await updateQueuedMemo(id, { content: "updated queued text" }, ["content"]);
+      });
+
+      await waitFor(() => expect(result.current.data?.content).toBe("updated queued text"));
+      expect(result.current.isUnavailable).toBe(false);
+      client.clear();
+    } finally {
+      resetOutboxForTests();
+      closeOfflineDatabaseForTests();
+      vi.unstubAllGlobals();
+    }
+  });
 });

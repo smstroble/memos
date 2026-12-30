@@ -2,15 +2,19 @@ import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import { getDevicePreferences } from "@/lib/device-preferences";
 import { memosInQueryData, withoutMemo } from "@/lib/memo-collection";
 import { memoNamePrefix } from "@/lib/resource-names";
+import type { InstanceProfile, InstanceSetting } from "@/types/proto/api/instance_service_pb";
 import type { UserSetting_TagsSetting } from "@/types/proto/api/user_service_pb";
 import { MEMO_REPLICA_STORE, SNAPSHOT_STORE, SYNC_STATE_STORE, VIEWS_STORE, withStore, withTransaction } from "./db";
-import { getPendingMemo } from "./outbox";
+import { newResourceId } from "./ids";
+import { MUTATION_RETRY_KEY_PREFIX } from "./mutation-outbox";
+import { getPendingMemo, OUTBOX_RETRY_KEY_PREFIX } from "./outbox";
 
 /**
  * The reading copy: what the app last showed, kept in the browser so it can be shown again
- * when the server does not answer. It has three parts: a snapshot of the account and the
- * instance the app last started with, the data of the views that were opened, and the
- * attachment images and files that were displayed (kept by the service worker).
+ * when the server does not answer. It has four parts: a snapshot of the account and the
+ * instance the app last started with, the data of the views that were opened, the normalized
+ * local replica of the signed-in user's personal memos, and the attachment images and files
+ * that were displayed (kept by the service worker).
  *
  * It is a copy, never a source: the server is asked first whenever it answers, and the
  * whole copy can be deleted at any time and downloaded again.
@@ -25,7 +29,7 @@ const IMAGE_CACHE = "memos-images";
 /** The cache of non-image attachments (PDFs, audio, docs), filled by the service worker while it exists. */
 const ATTACHMENT_CACHE = "memos-attachments";
 /** Bumped when the shape of what is stored changes. */
-const SCHEMA = 1;
+const SCHEMA = 2;
 const WRITE_DELAY_MS = 250;
 
 interface StoredView {
@@ -83,8 +87,24 @@ export const isReadingCopyEnabled = (): boolean => canKeepReadingCopy() && getDe
 // Counts each clearing of the copy. A read or a write that began before a clearing must not
 // bring back what the clearing removed, however quickly the copy is turned on again.
 let clearings = 0;
+/** Current clearing generation so sibling caches (e.g. local replica) abort stale writes. */
+export const getReadingCopyClearings = (): number => clearings;
 /** Whether the copy is on and has not been cleared since `since`. */
 const isStill = (since: number) => clearings === since && isReadingCopyEnabled();
+
+const clearListeners = new Set<() => void>();
+
+/** Calls `listener` immediately whenever this or another tab clears the reading copy. */
+export function subscribeReadingCopyCleared(listener: () => void): () => void {
+  clearListeners.add(listener);
+  return () => {
+    clearListeners.delete(listener);
+  };
+}
+
+function notifyCleared() {
+  for (const listener of clearListeners) listener();
+}
 
 /**
  * Another tab cleared the copy. This tab's count moves with it, so a read or a write that
@@ -92,14 +112,18 @@ const isStill = (since: number) => clearings === since && isReadingCopyEnabled()
  */
 export function noteClearingElsewhere() {
   clearings++;
+  preloadedSnapshots.clear();
+  heldInstance = undefined;
+  lastInstance = undefined;
   for (const { timer } of pendingWrites.values()) clearTimeout(timer);
   pendingWrites.clear();
+  notifyCleared();
 }
 
 // Set while a clearing has started and not yet finished in full. It outlives the page, so a
 // clearing cut short by leaving the page, or one whose deletion failed, is finished by the
 // next page before that page reads anything from the copy.
-const CLEARING_KEY = "memos-reading-copy-clearing";
+export const CLEARING_KEY = "memos-reading-copy-clearing";
 
 function markClearing(pending: boolean) {
   try {
@@ -139,6 +163,12 @@ async function copyIsUsable(): Promise<boolean> {
   await recovery;
   return !isClearingUnfinished();
 }
+
+/**
+ * Waits for any unfinished or in-flight reading-copy clearing to complete before
+ * sibling stores (such as the local memo replica) touch IndexedDB.
+ */
+export const waitForReadingCopyReady = (): Promise<boolean> => copyIsUsable();
 
 const CLEARING_CHANNEL = "memos-reading-copy";
 let clearingChannel: BroadcastChannel | null | undefined;
@@ -182,6 +212,35 @@ const isFresh = (time: number) => Date.now() - time <= READING_COPY_MAX_AGE_MS;
 // Snapshots
 // ---------------------------------------------------------------------------
 
+/** What is kept of the instance for a start with no server. */
+export interface InstanceSnapshot {
+  profile: InstanceProfile;
+  settings: InstanceSetting[];
+  /** JWT subject that owned this profile response, used to gate caller-scoped fields. */
+  tokenSubject?: string;
+}
+
+/** Strips caller-scoped profile fields (admin metadata, AI feature flags) from an InstanceProfile. */
+export function stripCallerScopedProfile(profile: InstanceProfile): InstanceProfile {
+  return { ...profile, admin: undefined, aiFeatures: undefined };
+}
+
+/** Strips caller-scoped fields from an InstanceSnapshot before persisting or restoring across accounts. */
+function stripCallerScopedInstanceSnapshot(snapshot: InstanceSnapshot): InstanceSnapshot {
+  return {
+    ...snapshot,
+    tokenSubject: undefined,
+    profile: stripCallerScopedProfile(snapshot.profile),
+  };
+}
+
+function stripCallerScopedInstance(value: unknown): unknown {
+  if (!value || typeof value !== "object" || !("profile" in value) || !value.profile || typeof value.profile !== "object") {
+    return value;
+  }
+  return stripCallerScopedInstanceSnapshot(value as InstanceSnapshot);
+}
+
 /**
  * Keeps what the app started with, for a later start with no server. A snapshot for a
  * different user than the one stored means someone else signed in: everything kept for the
@@ -191,9 +250,9 @@ export async function saveSnapshot(kind: SnapshotKind, user: string, value: unkn
   preloadedSnapshots.delete(kind);
   if (kind === "instance") lastInstance = { value };
   if (!isReadingCopyEnabled()) return;
-  if (kind === "instance" && viewUser === undefined) {
-    // The instance is known before the user is. Nothing is written for a visitor who is
-    // not signed in, so it waits in memory until a user is known.
+  if (kind === "instance" && !viewWriteAllowed) {
+    // The instance is known before the user is verified. Nothing is written for an
+    // unverified or unauthenticated start, so it waits in memory until identity is confirmed.
     heldInstance = { value };
     return;
   }
@@ -206,18 +265,24 @@ export async function saveSnapshot(kind: SnapshotKind, user: string, value: unkn
       const previous = await withStore<StoredSnapshot | undefined>(SNAPSHOT_STORE, "readonly", (store) => store.get("account"));
       if (!isStill(since)) return;
       if (previous && previous.user !== user) {
-        // Another account's copy goes first. That clearing is this write's own.
+        const instanceToRestore = lastInstance ? { value: stripCallerScopedInstance(lastInstance.value) } : undefined;
+        // Another account's copy goes first. That clearing is this write's own; if an extra
+        // clearing ran concurrently (e.g. sign-out), abort rather than restoring a snapshot.
         await clearReadingCopy();
+        if (clearings !== since + 1 || !isReadingCopyEnabled()) return;
         since = clearings;
-        // The instance is not the other account's, but went with it. It is kept again.
-        if (lastInstance) void saveSnapshot("instance", "", lastInstance.value);
+        // Only public instance metadata (no caller-scoped admin/AI fields) is restored.
+        if (instanceToRestore) void saveSnapshot("instance", "", instanceToRestore.value);
+        if (viewWriteAllowed && viewUser === user) void syncImageCache(user);
       }
     }
     const snapshot: StoredSnapshot = { kind, user, savedAt: Date.now(), schema: SCHEMA, value };
     await withTransaction(SNAPSHOT_STORE, "readwrite", (transaction) => {
       // Decided as the transaction is made: a clearing that began earlier has already been
       // seen here, and one that begins later runs after this write and removes it.
-      if (isStill(since)) transaction.objectStore(SNAPSHOT_STORE).put(snapshot);
+      if (isStill(since) && (kind !== "instance" || viewWriteAllowed)) {
+        transaction.objectStore(SNAPSHOT_STORE).put(snapshot);
+      }
     });
     noteCopyChanged();
   } catch (error) {
@@ -298,12 +363,59 @@ export async function loadSnapshot<T>(kind: SnapshotKind): Promise<{ user: strin
   return readSnapshotFromDB<T>(kind);
 }
 
+/**
+ * Returns the persisted account owner on disk (even if the account snapshot is expired
+ * beyond READING_COPY_MAX_AGE_MS), falling back across `SYNC_STATE_STORE`,
+ * `MEMO_REPLICA_STORE`, and `VIEWS_STORE`. Used during server verification to detect
+ * cross-account data before enabling caches.
+ */
+export async function getStoredAccountOwner(): Promise<string | undefined> {
+  if (!canKeepReadingCopy()) return undefined;
+  const since = clearings;
+  if (!(await copyIsUsable())) return undefined;
+  try {
+    const snapshot = await withStore<StoredSnapshot | undefined>(SNAPSHOT_STORE, "readonly", (store) => store.get("account"));
+    if (clearings !== since) return undefined;
+    if (snapshot?.user) return snapshot.user;
+    const syncKeys = await withStore<IDBValidKey[]>(SYNC_STATE_STORE, "readonly", (store) => store.getAllKeys());
+    if (clearings !== since) return undefined;
+    const firstKey = syncKeys?.find((key): key is string => typeof key === "string" && key.length > 0);
+    if (firstKey) return firstKey;
+    const replicaUser = await withTransaction<string | undefined>(MEMO_REPLICA_STORE, "readonly", (tx, done) => {
+      const req = tx.objectStore(MEMO_REPLICA_STORE).index("user").openKeyCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        if (typeof cursor.key === "string" && cursor.key.length > 0) done(cursor.key);
+        else cursor.continue();
+      };
+    });
+    if (clearings !== since) return undefined;
+    if (replicaUser) return replicaUser;
+    const viewUserFound = await withTransaction<string | undefined>(VIEWS_STORE, "readonly", (tx, done) => {
+      const req = tx.objectStore(VIEWS_STORE).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const row = cursor.value as StoredView | undefined;
+        if (row?.user) done(row.user);
+        else cursor.continue();
+      };
+    });
+    if (clearings !== since) return undefined;
+    return viewUserFound;
+  } catch {
+    return undefined;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Views
 // ---------------------------------------------------------------------------
 
 let viewUser: string | undefined;
-/** The instance snapshot of this start, held until a user is known. */
+let viewWriteAllowed = false;
+/** The instance snapshot of this start, held until a user is verified. */
 let heldInstance: { value: unknown } | undefined;
 /** The instance as last given to `saveSnapshot`, to keep it again after another account's copy was cleared. */
 let lastInstance: { value: unknown } | undefined;
@@ -311,15 +423,34 @@ let restoring = 0;
 /** Views written a moment ago. `dirty` says the view changed again since and is written once more. */
 const pendingWrites = new Map<string, { timer: ReturnType<typeof setTimeout>; query: Query; dirty: boolean }>();
 
-/** Whose views are kept and restored. Set as soon as the identity is known, before any view mounts. */
-export function setReadingCopyUser(user: string | undefined) {
+/**
+ * Whose views are kept and restored. Passing `{ readOnly: true }` during snapshot cold boot
+ * lets views restore from the stored reading copy while blocking writes until the server
+ * verifies the active session identity.
+ */
+export function setReadingCopyUser(user: string | undefined, options?: { readOnly?: boolean }) {
+  const previousUser = viewUser;
+  const switchedUser = previousUser !== undefined && user !== previousUser;
+  if (user === undefined || switchedUser) {
+    clearings++;
+    for (const { timer } of pendingWrites.values()) clearTimeout(timer);
+    pendingWrites.clear();
+    preloadedSnapshots.clear();
+    heldInstance = undefined;
+    lastInstance = user === undefined ? undefined : lastInstance ? { value: stripCallerScopedInstance(lastInstance.value) } : undefined;
+  }
   viewUser = user;
-  if (user !== undefined && heldInstance) {
+  viewWriteAllowed = user !== undefined && !options?.readOnly;
+  if (viewWriteAllowed && heldInstance) {
     const { value } = heldInstance;
     heldInstance = undefined;
     void saveSnapshot("instance", "", value);
   }
 }
+
+/** Whether writing user data to the reading copy (views and local replica) is currently permitted. */
+export const isReadingCopyWritable = (user?: string): boolean =>
+  viewWriteAllowed && isReadingCopyEnabled() && (user === undefined || viewUser === user);
 
 const isPendingMemoData = (data: unknown) => {
   const name = (data as { name?: unknown } | null)?.name;
@@ -329,7 +460,7 @@ const isPendingMemoData = (data: unknown) => {
 async function writeView(query: Query) {
   const user = viewUser;
   const { data, dataUpdatedAt } = query.state;
-  if (!user || data === undefined || !isReadingCopyEnabled()) return;
+  if (!user || !viewWriteAllowed || data === undefined || !isReadingCopyEnabled()) return;
   // A memo still in the outbox is not something the server has shown; it is kept there.
   if (isPendingMemoData(data)) return;
   const record: StoredView = {
@@ -345,7 +476,9 @@ async function writeView(query: Query) {
   if (!(await copyIsUsable())) return;
   try {
     await withTransaction(VIEWS_STORE, "readwrite", (transaction) => {
-      if (isStill(since)) transaction.objectStore(VIEWS_STORE).put(record);
+      if (isStill(since) && viewWriteAllowed && viewUser === user) {
+        transaction.objectStore(VIEWS_STORE).put(record);
+      }
     });
   } catch {
     // Data that cannot be stored, or a full disk: the view is simply not kept.
@@ -361,6 +494,7 @@ async function writeView(query: Query) {
  * reload a moment later needs.
  */
 function scheduleWrite(query: Query) {
+  if (!viewWriteAllowed) return;
   const pending = pendingWrites.get(query.queryHash);
   if (pending) {
     pending.dirty = true;
@@ -419,6 +553,8 @@ async function restoreView(queryClient: QueryClient, query: Query) {
   }
 }
 
+let activeQueryClient: QueryClient | undefined;
+
 function forgetMemoInMemory(client: QueryClient, name: string) {
   for (const [key, data] of client.getQueriesData({ queryKey: ["memos"] })) {
     const next = withoutMemo(data, name);
@@ -426,12 +562,18 @@ function forgetMemoInMemory(client: QueryClient, name: string) {
   }
 }
 
-/** A confirmed deletion or refusal must also remove copies in views that are no longer mounted. */
-export async function forgetUnavailableMemo(client: QueryClient, name: string) {
-  forgetMemoInMemory(client, name);
-  const user = viewUser;
-  if (!user || !canKeepReadingCopy()) return;
-  getClearingChannel()?.postMessage({ user, unavailableMemo: name });
+/** Removes tombstoned or revoked memos from this tab's query cache, sibling tabs, and unmounted views in VIEWS_STORE. */
+export async function purgeMemosFromViews(user: string, names: readonly string[]): Promise<void> {
+  if (!user || names.length === 0) return;
+  if (activeQueryClient && user === viewUser) {
+    for (const name of names) {
+      forgetMemoInMemory(activeQueryClient, name);
+    }
+  }
+  if (!canKeepReadingCopy()) return;
+  for (const name of names) {
+    getClearingChannel()?.postMessage({ user, unavailableMemo: name });
+  }
   try {
     await withTransaction(VIEWS_STORE, "readwrite", (transaction) => {
       const request = transaction.objectStore(VIEWS_STORE).openCursor();
@@ -440,16 +582,26 @@ export async function forgetUnavailableMemo(client: QueryClient, name: string) {
         if (!cursor) return;
         const view = cursor.value as StoredView;
         if (view.user === user && view.key[0] === "memos") {
-          const data = withoutMemo(view.data, name);
+          let data = view.data;
+          for (const name of names) {
+            data = withoutMemo(data, name);
+          }
           if (data !== view.data) cursor.update({ ...view, data });
         }
         cursor.continue();
       };
     });
   } catch {
-    // An unreadable view store can still hold the old text. Clear it before the next restore.
     await clearReadingCopy();
   }
+}
+
+/** A confirmed deletion or refusal must also remove copies in views that are no longer mounted. */
+export async function forgetUnavailableMemo(client: QueryClient, name: string) {
+  forgetMemoInMemory(client, name);
+  const user = viewUser;
+  if (!user) return;
+  await purgeMemosFromViews(user, [name]);
 }
 
 /** Drops views that are out of date, belong to another user or an incompatible schema, and the oldest beyond the cap. */
@@ -488,6 +640,7 @@ export async function trimViews(): Promise<void> {
  * is bounded by age and count instead (see `trimViews`).
  */
 export function startViewStore(queryClient: QueryClient): () => void {
+  activeQueryClient = queryClient;
   // Listening from the start, so a sign-out in another tab is heard here.
   const channel = getClearingChannel();
   const onMessage = (event: MessageEvent) => {
@@ -521,6 +674,7 @@ export function startViewStore(queryClient: QueryClient): () => void {
     document.addEventListener("visibilitychange", handleVisibility);
   }
   return () => {
+    if (activeQueryClient === queryClient) activeQueryClient = undefined;
     unsubscribe();
     channel?.removeEventListener("message", onMessage);
     if (typeof window !== "undefined") {
@@ -534,37 +688,63 @@ export function startViewStore(queryClient: QueryClient): () => void {
 // Images and clearing
 // ---------------------------------------------------------------------------
 
-async function measureImages() {
+const MEDIA_EPOCH_KEY = "/sw.js?media-cache-epoch";
+
+function notifyServiceWorkerClearMediaCaches(): void {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+  const controller = navigator.serviceWorker.controller;
+  controller?.postMessage({ type: "CLEAR_MEDIA_CACHES" });
+  void navigator.serviceWorker
+    .getRegistration()
+    .then((registration) => {
+      if (registration?.active && registration.active !== controller) {
+        registration.active.postMessage({ type: "CLEAR_MEDIA_CACHES" });
+      }
+    })
+    .catch(() => undefined);
+}
+
+async function measureCache(name: string) {
   // Only the worker with Web Locks support can populate this cache. Inspecting an
-  // empty cache must not create it: its existence enables offline image storage.
+  // empty cache must not create it: its existence enables offline media storage.
   const cache =
     typeof caches !== "undefined" && navigator.locks
-      ? await navigator.locks.request(IMAGE_CACHE, { mode: "shared" }, async () =>
-          (await caches.has(IMAGE_CACHE)) ? caches.open(IMAGE_CACHE) : undefined,
-        )
+      ? await navigator.locks.request(name, { mode: "shared" }, async () => ((await caches.has(name)) ? caches.open(name) : undefined))
       : undefined;
-  let imageCount = 0;
-  let imageBytes = 0;
+  let count = 0;
+  let bytes = 0;
   if (cache) {
     for (const key of await cache.keys()) {
+      const parsed = new URL(key.url);
+      if (`${parsed.pathname}${parsed.search}` === MEDIA_EPOCH_KEY) continue;
       const response = await cache.match(key);
       if (!response) continue;
       const length = Number(response.headers.get("content-length"));
-      imageBytes += Number.isFinite(length) && length > 0 ? length : (await response.blob()).size;
-      imageCount++;
+      bytes += Number.isFinite(length) && length > 0 ? length : (await response.blob()).size;
+      count++;
     }
   }
-  return { imageCount, imageBytes };
+  return { count, bytes };
 }
 
-/** Estimates stored payload sizes; counts each memo once even when several views contain it. */
+/** Aggregates both `memos-images` and `memos-attachments` caches under the media storage fields. */
+async function measureMediaCaches() {
+  const [images, attachments] = await Promise.all([measureCache(IMAGE_CACHE), measureCache(ATTACHMENT_CACHE)]);
+  return {
+    imageCount: images.count + attachments.count,
+    imageBytes: images.bytes + attachments.bytes,
+  };
+}
+
+/** Estimates stored payload sizes; counts each memo once even when several views or the local replica contain it. */
 export async function measureReadingCopy(user: string) {
   if (!(await copyIsUsable())) throw new Error("Reading copy is closed until its clearing finishes");
   const since = clearings;
-  const [views, snapshots, images] = await Promise.all([
+  const [views, snapshots, replicaRows, media] = await Promise.all([
     withStore<StoredView[]>(VIEWS_STORE, "readonly", (store) => store.getAll()),
     withStore<StoredSnapshot[]>(SNAPSHOT_STORE, "readonly", (store) => store.getAll()),
-    measureImages(),
+    withStore<{ user: string; memo?: { name?: string; parent?: string } }[]>(MEMO_REPLICA_STORE, "readonly", (store) => store.getAll()),
+    measureMediaCaches(),
   ]);
   if (user !== viewUser || since !== clearings || snapshots?.some((s) => s.kind === "account" && s.user !== user)) {
     throw new Error("Reading copy changed while measuring");
@@ -591,32 +771,73 @@ export async function measureReadingCopy(user: string) {
       if (memo?.name?.startsWith(memoNamePrefix)) (memo.parent ? comments : memos).add(memo.name);
     }
   }
-  return { dataBytes, memoCount: memos.size, commentCount: comments.size, ...images };
+  for (const row of replicaRows ?? []) {
+    if (row.user !== user) continue;
+    dataBytes += recordBytes(row);
+    if (row.memo?.name?.startsWith(memoNamePrefix)) (row.memo.parent ? comments : memos).add(row.memo.name);
+  }
+  return { dataBytes, memoCount: memos.size, commentCount: comments.size, ...media };
 }
 
 // The worker takes the same lock while obtaining a handle. A deletion cannot fall
 // between its existence check and open(), which would recreate the cache.
-async function setCacheEnabled(name: string, enabled: boolean): Promise<void> {
+async function setCacheEnabled(name: string, user: string | undefined, since?: number): Promise<void> {
   const change = async () => {
-    if (enabled && isReadingCopyEnabled()) await caches.open(name);
-    else await caches.delete(name);
+    if (!user || !isReadingCopyEnabled()) {
+      await caches.delete(name);
+      return;
+    }
+    // Re-check clearing generation and verified write permission inside the lock so a
+    // sign-out, account switch, or unverified snapshot-boot toggle cannot recreate caches.
+    if ((since !== undefined && !isStill(since)) || !viewWriteAllowed || viewUser !== user) {
+      return;
+    }
+    const prefix = `${user}:`;
+    const existing = (await caches.has(name)) ? await caches.open(name) : undefined;
+    const epochResponse = existing ? await existing.match(MEDIA_EPOCH_KEY) : undefined;
+    const epochText = epochResponse ? await epochResponse.text().catch(() => "") : "";
+    const matchesOwner = epochText.startsWith(prefix) && epochText.length > prefix.length;
+    if (!matchesOwner) {
+      if (existing) {
+        notifyServiceWorkerClearMediaCaches();
+        await caches.delete(name);
+      }
+      const cache = await caches.open(name);
+      try {
+        await cache.put(MEDIA_EPOCH_KEY, new Response(`${prefix}${newResourceId()}`, { headers: { "content-type": "text/plain" } }));
+      } catch (error) {
+        // Never leave an un-nonced media cache open if storing the session nonce fails.
+        await caches.delete(name).catch(() => undefined);
+        throw error;
+      }
+    }
   };
   if (navigator.locks) await navigator.locks.request(name, change);
   else await change();
 }
 
-async function setImageCacheEnabled(enabled: boolean): Promise<void> {
-  await Promise.all([setCacheEnabled(IMAGE_CACHE, enabled), setCacheEnabled(ATTACHMENT_CACHE, enabled)]);
+async function setMediaCachesEnabled(user: string | undefined): Promise<void> {
+  const enabling = Boolean(user && isReadingCopyEnabled());
+  if (enabling) {
+    if (!viewWriteAllowed || viewUser !== user) return;
+    const since = clearings;
+    if (!(await copyIsUsable()) || !isStill(since) || !viewWriteAllowed || viewUser !== user) return;
+    await Promise.all([setCacheEnabled(IMAGE_CACHE, user, since), setCacheEnabled(ATTACHMENT_CACHE, user, since)]);
+    return;
+  }
+  notifyServiceWorkerClearMediaCaches();
+  await Promise.all([setCacheEnabled(IMAGE_CACHE, undefined), setCacheEnabled(ATTACHMENT_CACHE, undefined)]);
 }
 
 /**
- * Turns the image and attachment caches on or off to match the reading copy. The service worker
- * fills these caches only while they exist, so creating and deleting them here is the whole switch.
+ * Turns the image and attachment caches on or off to match the reading copy and binds
+ * their epoch marker to the verified user. The service worker fills these caches only
+ * while they exist, so creating, rotating, and deleting them here is the whole switch.
  */
-export async function syncImageCache(signedIn: boolean): Promise<void> {
+export async function syncImageCache(user: string | undefined): Promise<void> {
   if (typeof caches === "undefined") return;
   try {
-    await setImageCacheEnabled(signedIn);
+    await setMediaCachesEnabled(user);
   } catch {
     // No Cache Storage here.
   }
@@ -630,14 +851,33 @@ export function clearReadingCopy(): Promise<void> {
   return runClearing(false);
 }
 
+function clearRetryAfterStorageKeys(): void {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && (key.startsWith(OUTBOX_RETRY_KEY_PREFIX) || key.startsWith(MUTATION_RETRY_KEY_PREFIX))) {
+        keys.push(key);
+      }
+    }
+    for (const key of keys) localStorage.removeItem(key);
+  } catch {
+    // No localStorage available.
+  }
+}
+
 /**
  * Clears the copy. `recovering` finishes a clearing that was announced before and left
  * undone: it voids nothing new, so work that waited for it goes ahead on the emptied copy.
  */
 async function runClearing(recovering: boolean): Promise<void> {
-  preloadedSnapshots.clear();
   if (!recovering) {
     clearings++;
+    preloadedSnapshots.clear();
+    heldInstance = undefined;
+    lastInstance = undefined;
+    clearRetryAfterStorageKeys();
+    notifyCleared();
     // The other tabs hold the same copy. Their reads and writes under way must not bring it back.
     getClearingChannel()?.postMessage("cleared");
   }
@@ -652,7 +892,7 @@ async function runClearing(recovering: boolean): Promise<void> {
     hasDatabase ? withStore(SNAPSHOT_STORE, "readwrite", (store) => store.clear()) : undefined,
     hasDatabase ? withStore(MEMO_REPLICA_STORE, "readwrite", (store) => store.clear()) : undefined,
     hasDatabase ? withStore(SYNC_STATE_STORE, "readwrite", (store) => store.clear()) : undefined,
-    typeof caches !== "undefined" ? setImageCacheEnabled(false) : undefined,
+    typeof caches !== "undefined" ? setMediaCachesEnabled(undefined) : undefined,
   ]);
   clearingsUnderWay.add(work);
   const results = await work;
@@ -670,13 +910,16 @@ async function runClearing(recovering: boolean): Promise<void> {
 
 /** Test seam: forgets everything held in memory, as a fresh page load would. */
 export function resetReadingCopyForTests() {
+  activeQueryClient = undefined;
   preloadedSnapshots.clear();
   recovery = undefined;
   clearingsUnderWay.clear();
   clearingFailed = false;
   writesSinceTrim = 0;
   changeListeners.clear();
+  clearListeners.clear();
   viewUser = undefined;
+  viewWriteAllowed = false;
   heldInstance = undefined;
   lastInstance = undefined;
   restoring = 0;

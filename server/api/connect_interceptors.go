@@ -60,8 +60,8 @@ func (*MetadataInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc 
 		if token := header.Get(challengeTokenHeader); token != "" {
 			md.Set(challengeTokenMetadataKey, token)
 		}
-		if key := header.Get(idempotencyKeyHeader); key != "" {
-			md.Set(idempotencyKeyMetadataKey, key)
+		for _, key := range header.Values(idempotencyKeyHeader) {
+			md.Append(idempotencyKeyMetadataKey, key)
 		}
 
 		// Set metadata in context so services can use metadata.FromIncomingContext()

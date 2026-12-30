@@ -15,9 +15,9 @@ import {
 import { type ReactElement, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { applyMemoBatch, type MemoBatchAction } from "@/hooks/useMemoQueries";
+import { useMutationOutboxAvailable } from "@/hooks/useOutbox";
 import { useReachability } from "@/hooks/useReachability";
 import { useSpaces } from "@/hooks/useSpaceQueries";
-import { isMutationOutboxAvailable } from "@/lib/offline/mutation-outbox";
 import type { OutboxItem } from "@/lib/offline/outbox";
 import { showErrorToast, toast } from "@/lib/toast";
 import type { Memo } from "@/types/proto/api/memo_service_pb";
@@ -119,7 +119,8 @@ function SelectionBar({ owner, archived, memos, eligible, onChange, pending, set
   const selectedLabel = t("memo.batch.selected", { count });
   const busy = !!pending;
   const unreachable = useReachability() === "unreachable";
-  const offlineBlocked = unreachable && !isMutationOutboxAvailable();
+  const mutationOutboxAvailable = useMutationOutboxAvailable();
+  const offlineBlocked = unreachable && !mutationOutboxAvailable;
   const disabled = busy || !memos.length || offlineBlocked;
   const action = archived ? "restore" : "archive";
   const label = t(archived ? "common.restore" : "common.archive");
@@ -242,7 +243,7 @@ function SelectionBar({ owner, archived, memos, eligible, onChange, pending, set
           moving={dialog === "move"}
           memos={memos}
           spaces={spaces}
-          disabled={disabled}
+          disabled={disabled || (dialog === "move" && unreachable)}
           busy={busy}
           onClose={() => setDialog(undefined)}
           onApply={(updates) => run({ type: "update", updates })}
